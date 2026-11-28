@@ -2,7 +2,7 @@ const isOwnerOrSudo = require('../lib/isOwner');
 const fs = require('fs/promises');
 const path = require('path');
 const axios = require('axios');
-const { Button } = require('../lib/messageBuilder');
+const { ButtonV2 } = require('../lib/messageBuilder');
 
 // ═══════════════════════════════════════════════════════════
 // CONFIGURATION
@@ -331,11 +331,11 @@ async function sendUpdateResult(sock, chatId, message, result, quoted) {
     }
 
     try {
-        const updateButton = new Button(sock)
-            .setBody(message)
-            .setFooter('MICKEYGLITCH • UPDATE SYSTEM')
-            .addReply('⬇️ Install Update', '.update')
-            .addReply('🔄 Re-check', '.checkupdates');
+        const updateButton = new ButtonV2(sock)
+            .text(message)
+            .footer('MICKEYGLITCH • UPDATE SYSTEM')
+            .button('⬇️ Install Update', '.update')
+            .button('🔄 Re-check', '.checkupdates');
 
         await updateButton.send(chatId, { quoted, fallbackText: message });
     } catch (err) {
