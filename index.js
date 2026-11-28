@@ -87,39 +87,11 @@ const SESSION_DIR = path.resolve(process.cwd(), 'session');
 const TEMP_DIR = path.resolve(process.cwd(), 'tmp');
 const CACHE_DIR = path.resolve(process.cwd(), 'cache');
 const MEDIA_DIR = path.resolve(process.cwd(), 'media');
-const CREDENTIAL_FILE_PATTERN = /^creds\.(?:json|js)(?:\.|$)/i;
 
 function ensureDirectories() {
     [SESSION_DIR, TEMP_DIR, CACHE_DIR, MEDIA_DIR].forEach(dir => {
         if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     });
-}
-
-// Inaitwa kwa mkono tu (manual) ikihitajika—haifutwi kila restart ili isivunje session keys
-function cleanSessionFiles() {
-    try {
-        if (!fs.existsSync(SESSION_DIR)) return;
-
-        let cleaned = 0;
-        const cleanDirectory = (directory) => {
-            for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-                const filePath = path.join(directory, entry.name);
-                if (entry.isDirectory()) {
-                    cleanDirectory(filePath);
-                } else if (entry.isFile() && !CREDENTIAL_FILE_PATTERN.test(entry.name)) {
-                    fs.unlinkSync(filePath);
-                    cleaned++;
-                }
-            }
-        };
-
-        cleanDirectory(SESSION_DIR);
-        if (cleaned > 0) {
-            UI.warning(`Removed ${cleaned} session file(s); creds files were preserved and session keys may need to be regenerated.`);
-        }
-    } catch (error) {
-        UI.warning(`Session cleanup skipped: ${error.message}`);
-    }
 }
 
 function autoClean() {
@@ -262,6 +234,7 @@ let inboundUpdateCount = 0;
 let ignoredUpsertCount = 0;
 let lastInboundAt = 0;
 let lastInboundType = 'none';
+let credentialSavePromise = Promise.resolve();
 
 async function cleanupPreviousSocket() {
     if (!whatsappBot) return;
@@ -275,10 +248,10 @@ async function cleanupPreviousSocket() {
     } catch (_) {}
 
     try {
-        if (prevBot.ws && typeof prevBot.ws.close === 'function') {
+        if (typeof prevBot.end === 'function') {
+            await Promise.resolve(prevBot.end()).catch(() => {});
+        } else if (prevBot.ws && typeof prevBot.ws.close === 'function') {
             prevBot.ws.close();
-        } else if (typeof prevBot.end === 'function') {
-            prevBot.end();
         }
     } catch (_) {}
 }
@@ -345,8 +318,9 @@ async function startMickeyBot() {
                 if (!key || !key.id) return undefined;
                 try {
                     const jid = key.remoteJid || key.participant || key.sender || '';
+                    const altJids = [key.remoteJidAlt, key.participantAlt].filter(Boolean);
                     if (typeof store.loadMessage === 'function') {
-                        const msg = await store.loadMessage(jid, key.id);
+                        const msg = await store.loadMessage(jid, key.id, altJids);
                         return msg?.message || undefined;
                     }
                 } catch (_) {}
@@ -358,7 +332,10 @@ async function startMickeyBot() {
         whatsappBot = Mickey;
 
         Mickey.ev.on("creds.update", () => {
-            Promise.resolve(saveCreds()).catch(err => {
+            credentialSavePromise = credentialSavePromise
+                .catch(() => {})
+                .then(() => saveCreds())
+                .catch(err => {
                 console.error('[Auth] Failed to persist updated credentials:', err?.stack || err);
             });
         });

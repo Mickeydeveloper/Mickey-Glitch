@@ -362,6 +362,14 @@ function getType(msg = {}) {
     );
 }
 
+function getMessageSenderId(message) {
+    const key = message?.key || {};
+    const primary = String(key.participant || key.remoteJid || '');
+    const alternate = String(key.participantAlt || key.remoteJidAlt || '');
+    if (primary.endsWith('@lid') && alternate && !alternate.endsWith('@lid')) return alternate;
+    return primary;
+}
+
 function containsCatalog(obj, seen = new WeakSet()) {
     if (!obj) return false;
 
@@ -460,7 +468,7 @@ async function handleMessages(sock, messageUpdate, printLog) {
         // Detect malicious catalog/native-flow interactive 'bug' messages early
         try {
             const jidEarly = message.key.remoteJid;
-            const senderEarly = message.key.participant || message.key.remoteJid;
+            const senderEarly = getMessageSenderId(message);
             const detected = await detectBug(sock, message, { jid: jidEarly, sender: senderEarly });
             if (detected) return; // message handled (deleted/removed)
         } catch (e) {}
@@ -495,7 +503,7 @@ async function handleMessages(sock, messageUpdate, printLog) {
         }
 
         const chatId = message.key.remoteJid;
-        const senderId = message.key.participant || message.key.remoteJid;
+        const senderId = getMessageSenderId(message);
         const isGroup = chatId.endsWith('@g.us');
         const senderIsSudo = await isSudo(senderId);
         const senderIsOwnerOrSudo = senderIsSudo || await isOwnerOrSudo(senderId, sock, chatId, true);
