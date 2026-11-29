@@ -229,11 +229,13 @@ let whatsappBot = null;
 let isWhatsAppRunning = false;
 let reconnectAttempts = 0;
 let isStartingBot = false;
+let isReconnecting = false;
 let startupCleanupDone = false;
 let inboundUpdateCount = 0;
 let ignoredUpsertCount = 0;
 let lastInboundAt = 0;
 let lastInboundType = 'none';
+let lastSocketRefreshAt = 0;
 let credentialSavePromise = Promise.resolve();
 
 async function cleanupPreviousSocket() {
@@ -254,6 +256,19 @@ async function cleanupPreviousSocket() {
             prevBot.ws.close();
         }
     } catch (_) {}
+}
+
+async function scheduleReconnect(delayMs, reasonText) {
+    if (isReconnecting) return;
+    isReconnecting = true;
+    try {
+        if (reasonText) console.log(reasonText);
+        await delay(delayMs);
+        isStartingBot = false;
+        await startMickeyBot();
+    } finally {
+        isReconnecting = false;
+    }
 }
 
 async function startMickeyBot() {
@@ -336,8 +351,8 @@ async function startMickeyBot() {
                 .catch(() => {})
                 .then(() => saveCreds())
                 .catch(err => {
-                console.error('[Auth] Failed to persist updated credentials:', err?.stack || err);
-            });
+                    console.error('[Auth] Failed to persist updated credentials:', err?.stack || err);
+                });
         });
 
         if (typeof store.bind === 'function') {
@@ -489,9 +504,8 @@ async function startMickeyBot() {
                     UI.error('Session structure revoked (Logged Out). Flashing memory...');
                     clearSession();
                     reconnectAttempts = 0;
-                    isStartingBot = false;
-                    await delay(3000);
-                    return startMickeyBot();
+                    await scheduleReconnect(3000);
+                    return;
                 }
 
                 if (statusCode === DisconnectReason.connectionClosed || statusCode === DisconnectReason.connectionLost) {
@@ -501,10 +515,10 @@ async function startMickeyBot() {
                 if (reconnectAttempts < 20) {
                     const delayTime = Math.min(3000 + (reconnectAttempts * 1500), 45000);
                     reconnectAttempts++;
-                    console.log(chalk.cyan(`  🔄 [RECONNECT] Attempting re-entry in ${(delayTime / 1000).toFixed(1)}s... (${reconnectAttempts}/20)`));
-                    isStartingBot = false;
-                    await delay(delayTime);
-                    return startMickeyBot();
+                    await scheduleReconnect(
+                        delayTime,
+                        chalk.cyan(`  🔄 [RECONNECT] Attempting re-entry in ${(delayTime / 1000).toFixed(1)}s... (${reconnectAttempts}/20)`)
+                    );
                 } else {
                     UI.error('Max reconnection threshold reached. Manual restart mandatory.');
                     process.exit(1);
@@ -567,9 +581,7 @@ async function startMickeyBot() {
                 UI.error('Pairing pipeline blocked: ' + err.message);
                 if (pairingAttempts < 3) {
                     pairingAttempts++;
-                    isStartingBot = false;
-                    await delay(5000);
-                    return startMickeyBot();
+                    await scheduleReconnect(5000);
                 }
             }
         }
@@ -577,9 +589,8 @@ async function startMickeyBot() {
         return Mickey;
     } catch (err) {
         UI.error('Critical exception detected: ' + err.message);
-        isStartingBot = false;
-        await delay(5000);
-        return startMickeyBot();
+        await scheduleReconnect(5000);
+        return whatsappBot;
     } finally {
         isStartingBot = false;
     }
@@ -593,12 +604,30 @@ function startKeepAlive() {
         if (whatsappBot && isWhatsAppRunning && typeof whatsappBot.sendPresenceUpdate === 'function') {
             void whatsappBot.sendPresenceUpdate('available').catch(() => {});
         }
+
         const status = isWhatsAppRunning ? chalk.greenBright('ONLINE') : chalk.redBright('OFFLINE');
         const ram = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
-        const inboundAge = lastInboundAt ? `${Math.floor((Date.now() - lastInboundAt) / 60000)}m ago` : 'none yet';
+        const inboundAgeMs = lastInboundAt ? (Date.now() - lastInboundAt) : null;
+        const inboundAge = inboundAgeMs !== null ? `${Math.floor(inboundAgeMs / 60000)}m ago` : 'none yet';
         const heap = (process.memoryUsage().heapUsed / 1024 / 1024).toFixed(1);
+
         console.log(chalk.hex('#30363D')('  ├─') + chalk.bgHex('#161B22').hex('#C9D1D9').bold(' MONITOR ') + chalk.hex('#30363D')('  status ') + status + chalk.hex('#30363D')('  •  RSS ') + chalk.yellowBright(`${ram} MB`) + chalk.hex('#30363D')('  •  Heap ') + chalk.yellowBright(`${heap} MB`));
         console.log(chalk.hex('#30363D')('  └─') + chalk.hex('#C9D1D9')(` inbound updates=${inboundUpdateCount}, ignored non-notify=${ignoredUpsertCount}, last=${lastInboundType} ${inboundAge}`));
+
+        // Ikiwa bot imeshapokea ujumbe angalau mara moja lakini imekaa kimya >= dakika 60 na haijafanya refresh ndani ya saa 1
+        const canRefreshStaleSocket =
+            isWhatsAppRunning &&
+            !isStartingBot &&
+            !isReconnecting &&
+            inboundAgeMs !== null &&
+            inboundAgeMs >= 60 * 60 * 1000 &&
+            (Date.now() - lastSocketRefreshAt) >= 60 * 60 * 1000;
+
+        if (canRefreshStaleSocket) {
+            lastSocketRefreshAt = Date.now();
+            UI.warning(`No inbound updates for ${Math.floor(inboundAgeMs / 60000)}m; refreshing WhatsApp socket...`);
+            void scheduleReconnect(1500);
+        }
     }, 5 * 60 * 1000);
 }
 
@@ -606,6 +635,14 @@ function startKeepAlive() {
 // INITIALIZATION ENTRYPOINT
 // ────────────────────────────────────────────────
 async function initializeBot() {
+    process.on('unhandledRejection', (reason) => {
+        console.error('[UnhandledRejection]', reason?.stack || reason);
+    });
+
+    process.on('uncaughtException', (err) => {
+        console.error('[UncaughtException]', err?.stack || err);
+    });
+
     UI.banner();
     startKeepAlive();
 
