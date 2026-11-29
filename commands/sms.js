@@ -44,6 +44,14 @@ if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
+// ─── FUNCTION MPYA YA KUSAFISHA SMS ───
+function cleanSmsText(text) {
+    if (!text) return '';
+    // Inaondoa alama za nyota, underscore, tilde na alama ya hash
+    return text.replace(/[*_~#]/g, '').trim();
+}
+// ───────────────────────────────────────
+
 function loadCreditsStore() {
     try {
         if (!fs.existsSync(CREDITS_FILE)) {
@@ -254,9 +262,12 @@ async function sendTapsaSms({ phoneNumber, smsText, senderId, apiKey }) {
         throw new Error('SMSTAPSA_API_KEY haijapatikana.');
     }
 
+    // Tunatumia cleanSmsText hapa kabla ya kutuma
+    const cleanMessage = cleanSmsText(smsText);
+
     const bodyPayload = {
         phoneNumbers: [phoneNumber],
-        message: smsText,
+        message: cleanMessage, // Tumetumia ujumbe uliosafishwa
     };
     if (senderId) {
         bodyPayload.senderId = senderId;
@@ -548,7 +559,7 @@ async function smsCommand(sock, chatId, senderId, text, message, extraArgs) {
             `• *Kwa:* +${recipientFormatted}\n` +
             `• *Status:* ${deliveryStatus}\n` +
             `• *Sender ID:* ${usedSender}\n` +
-            `• *Ujumbe:* ${smsMessage}\n` +
+            `• *Ujumbe:* ${cleanSmsText(smsMessage)}\n` + // Hapa pia tumesafisha kwenye reply
             `• *Credits zilizokatwa:* -${SMS_COST_CREDITS} credits\n` +
             `• *Credits zilizobaki:* *${deduction.remaining} credits*${msgId}`
         );
