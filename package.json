@@ -18,7 +18,7 @@
     "install:panel": "npm install --legacy-peer-deps",
     "install:force": "npm install --force",
     "test": "echo \"Error: no test specified\" && exit 1",
-    "docker:build": "docker build -t knightbot . && docker run -e SESSION_ID=$SESSION_ID knightbot"
+    "docker:build": "docker build -t Mickeyglitch. && docker run -e SESSION_ID=$SESSION_ID Mickeyglitch"
   },
   "keywords": [
     "whatsapp-bot"
@@ -84,7 +84,7 @@
     "youtubedl-core": "^4.11.7",
     "yt-search": "^2.13.1",
     "ytdl-core": "^4.11.5",
-    "gifted-btns": "^1.0.2"
+    
   },
   "overrides": {
     "jimp": "^1.6.0"
