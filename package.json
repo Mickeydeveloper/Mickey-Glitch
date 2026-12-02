@@ -31,6 +31,8 @@
     "@hapi/boom": "^10.0.1",
     "@types/node": "^18.0.6",
     "@mickeyteam/baileys": "github:Mickeymozy/Mickeyteam-baileys",
+    "@whiskeysockets/baileys": "7.0.0",
+    "@napi-rs/canvas": "^1.2.1",
     "awesome-phonenumber": "^5.9.0",
     "axios": "^1.8.4",
     "acrcloud": "^1.4.0",
@@ -90,6 +92,6 @@
     "jimp": "^1.6.0"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.17.0"
   }
 }

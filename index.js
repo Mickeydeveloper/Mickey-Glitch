@@ -382,6 +382,7 @@ const startBot = async () => {
         // --- Message Handler with Decrypt Error Recovery ---
         ev.on("messages.upsert", async (chatUpdate) => {
             const messages = Array.isArray(chatUpdate?.messages) ? chatUpdate.messages : [];
+            console.log(`[Message] Upsert received (type=${chatUpdate?.type || 'unknown'}, count=${messages.length})`);
             inboundUpdateCount += messages.length;
             if (messages.length) {
                 lastInboundAt = Date.now();
@@ -396,7 +397,15 @@ const startBot = async () => {
                 const jid = message?.key?.remoteJid;
                 const messageId = message?.key?.id || 'unknown';
                 if (!message?.message || typeof jid !== 'string') continue;
-                if (jid === 'status@broadcast' || message.key?.fromMe || isDuplicateMessage(message)) continue;
+                if (jid === 'status@broadcast') continue;
+                if (message.key?.fromMe) {
+                    console.log(`[Message] Ignored own message (id=${messageId})`);
+                    continue;
+                }
+                if (isDuplicateMessage(message)) {
+                    console.log(`[Message] Ignored duplicate (id=${messageId})`);
+                    continue;
+                }
 
                 console.log(`[Message] Received notify (jid=${jid}, id=${messageId})`);
                 try {
@@ -475,9 +484,14 @@ const startBot = async () => {
                 UI.divider();
 
                 try {
-                    await MickeyHelper.handleConnection(sock, UI);
+                    if (typeof MickeyHelper?.handleConnection === 'function') {
+                        await MickeyHelper.handleConnection(sock, UI);
+                    } else {
+                        UI.warning('Connection helper is unavailable; WhatsApp socket remains active.');
+                    }
                 } catch (e) {
-                    UI.warning('Connection helper failed: ' + (e?.message || e));
+                    console.error('[Connection Helper] Failed:', e?.stack || e);
+                    UI.warning('Connection helper failed; WhatsApp socket remains active.');
                 }
 
                 if (rl) {
@@ -557,8 +571,7 @@ const startBot = async () => {
                 UI.info('Waiting for authorization handshakes... (10-30s)');
 
                 keepAliveInterval = setInterval(() => {
-                    if (isWhatsAppRunning && typeof sock.sendPresenceUpdate === 'function') {
-                        void sock.sendPresenceUpdate('available').catch(err => console.error('[Connection] Presence update failed:', err?.stack || err));
+                    if (isWhatsAppRunning) {
                         stopPairingTimers();
                     }
                 }, 5000);
@@ -595,10 +608,6 @@ const startBot = async () => {
 // ────────────────────────────────────────────────
 function startKeepAlive() {
     setInterval(() => {
-        if (whatsappBot && isWhatsAppRunning && typeof whatsappBot.sendPresenceUpdate === 'function') {
-            void whatsappBot.sendPresenceUpdate('available').catch(err => console.error('[Connection] Presence update failed:', err?.stack || err));
-        }
-
         const status = isWhatsAppRunning ? chalk.greenBright('ONLINE') : chalk.redBright('OFFLINE');
         const ram = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
         const inboundAgeMs = lastInboundAt ? (Date.now() - lastInboundAt) : null;

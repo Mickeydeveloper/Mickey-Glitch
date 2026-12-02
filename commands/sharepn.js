@@ -17,10 +17,6 @@ async function run(ctx) {
     });
     m.q = m.args.join(' ').trim();
     m.isOwner = await isOwnerOrSudo(m.senderId, m.sock, m.chatId);
-    const amount = /^\d+$/.test(args[0] || '') ? Number(args[0]) : NaN;
-    if (!Number.isInteger(amount) || amount < 1 || amount > MAX_SENDS) {
-        return m.sock.sendMessage(m.chatId, { react: { text, key: m.msg.key } });
-    };
 
     if (!m.isOwner) {
         return m.reply('❌ Owner au sudo pekee anaweza kutumia command hii.');
