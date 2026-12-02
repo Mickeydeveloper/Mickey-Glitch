@@ -13,18 +13,10 @@ const fs = require('fs');
 const path = require('path');
 const chalk = require('chalk');
 const pino = require("pino");
-const NodeCache = require("node-cache");
 const readline = require("readline");
-const {
-    default: makeWASocket,
-    useMultiFileAuthState,
-    DisconnectReason,
-    fetchLatestBaileysVersion,
-    makeCacheableSignalKeyStore,
-    delay
-} = require("@whiskeysockets/baileys");
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-const { handleMessages, handleGroupParticipantUpdate, handleStatus } = require("./main");
+const { handleMessages, handleGroupParticipantUpdate } = require("./main");
 const { handleAnticall } = require("./commands/anticall");
 const { getButtonId, isButtonResponse, autoDetectButtonCommand, isCommandId } = require("./lib/buttonLoader");
 const store = require("./lib/lightweight_store");
@@ -83,13 +75,13 @@ global.themeemoji = '•';
 // ────────────────────────────────────────────────
 // PATHS & AUTO CLEANUP
 // ────────────────────────────────────────────────
-const SESSION_DIR = path.resolve(process.cwd(), 'session');
+const AUTH_DIR = path.resolve(process.cwd(), 'auth_info');
 const TEMP_DIR = path.resolve(process.cwd(), 'tmp');
 const CACHE_DIR = path.resolve(process.cwd(), 'cache');
 const MEDIA_DIR = path.resolve(process.cwd(), 'media');
 
 function ensureDirectories() {
-    [SESSION_DIR, TEMP_DIR, CACHE_DIR, MEDIA_DIR].forEach(dir => {
+    [AUTH_DIR, TEMP_DIR, CACHE_DIR, MEDIA_DIR].forEach(dir => {
         if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     });
 }
@@ -120,24 +112,6 @@ function autoClean() {
             console.log(chalk.cyan(`▓▒░ [CLEANER] auto-purged ${cleaned} temporary cache files.`));
         }
     } catch (_) {}
-}
-
-// ────────────────────────────────────────────────
-// SESSION MANAGEMENT
-// ────────────────────────────────────────────────
-function clearSession() {
-    try {
-        if (fs.existsSync(SESSION_DIR)) {
-            UI.warning('Clearing corrupted/expired session files...');
-            fs.rmSync(SESSION_DIR, { recursive: true, force: true });
-            UI.success('Session directory wiped successfully!');
-        }
-        ensureDirectories();
-        return true;
-    } catch (err) {
-        UI.error(`Failed to clear session: ${err.message}`);
-        return false;
-    }
 }
 
 // ────────────────────────────────────────────────
@@ -229,14 +203,78 @@ let whatsappBot = null;
 let isWhatsAppRunning = false;
 let reconnectAttempts = 0;
 let isStartingBot = false;
-let isReconnecting = false;
 let startupCleanupDone = false;
 let inboundUpdateCount = 0;
 let ignoredUpsertCount = 0;
 let lastInboundAt = 0;
 let lastInboundType = 'none';
-let lastSocketRefreshAt = 0;
+let reconnectTimer = null;
 let credentialSavePromise = Promise.resolve();
+let makeWASocket;
+let useMultiFileAuthState;
+let DisconnectReason;
+let Browsers;
+
+const processedMessageIds = new Map();
+const MAX_PROCESSED_MESSAGE_IDS = 10000;
+const PROCESSED_MESSAGE_TTL_MS = 6 * 60 * 60 * 1000;
+
+async function loadBaileys() {
+    if (makeWASocket) return;
+
+    const baileys = await import('@mickeyteam/baileys');
+    makeWASocket = baileys.default || baileys.makeWASocket;
+    useMultiFileAuthState = baileys.useMultiFileAuthState;
+    DisconnectReason = baileys.DisconnectReason;
+    Browsers = baileys.Browsers;
+
+    if (!makeWASocket || !useMultiFileAuthState || !DisconnectReason || !Browsers) {
+        throw new Error('The installed @mickeyteam/baileys package is missing required exports.');
+    }
+}
+
+function isDuplicateMessage(message) {
+    const jid = message?.key?.remoteJid;
+    const id = message?.key?.id;
+    if (typeof jid !== 'string' || typeof id !== 'string' || !id) return false;
+
+    const now = Date.now();
+    if (processedMessageIds.has(id)) return true;
+
+    if (processedMessageIds.size >= MAX_PROCESSED_MESSAGE_IDS) {
+        for (const [messageKey, timestamp] of processedMessageIds) {
+            if (now - timestamp > PROCESSED_MESSAGE_TTL_MS) processedMessageIds.delete(messageKey);
+        }
+        while (processedMessageIds.size >= MAX_PROCESSED_MESSAGE_IDS) {
+            processedMessageIds.delete(processedMessageIds.keys().next().value);
+        }
+    }
+
+    processedMessageIds.set(id, now);
+    return false;
+}
+
+const handleCommand = async (sock, message) => {
+    const content = message?.message;
+    if (!content || typeof content !== 'object') return;
+
+    for (const [type, field] of [
+        ['conversation', 'conversation'],
+        ['extendedTextMessage', 'text'],
+        ['imageMessage', 'caption'],
+        ['videoMessage', 'caption']
+    ]) {
+        const text = content[type]?.[field] ?? (type === 'conversation' ? content.conversation : undefined);
+        if (typeof text !== 'string') continue;
+        if (/^\s*[!/]/.test(text)) {
+            const replacement = text.replace(/^(\s*)[!/]/, '$1.');
+            if (type === 'conversation') content.conversation = replacement;
+            else content[type][field] = replacement;
+        }
+    }
+
+    await handleMessages(sock, { type: 'notify', messages: [message] }, true);
+};
 
 async function cleanupPreviousSocket() {
     if (!whatsappBot) return;
@@ -258,24 +296,23 @@ async function cleanupPreviousSocket() {
     } catch (_) {}
 }
 
-async function scheduleReconnect(delayMs, reasonText) {
-    if (isReconnecting) return;
-    isReconnecting = true;
-    try {
-        if (reasonText) console.log(reasonText);
-        await delay(delayMs);
-        isStartingBot = false;
-        await startMickeyBot();
-    } finally {
-        isReconnecting = false;
-    }
+function scheduleReconnect(delayMs, reasonText) {
+    if (reconnectTimer) return;
+    if (reasonText) console.log(reasonText);
+
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        void startBot();
+    }, delayMs);
+    reconnectTimer.unref?.();
 }
 
-async function startMickeyBot() {
+const startBot = async () => {
     if (isStartingBot) return whatsappBot;
     isStartingBot = true;
 
     try {
+        await loadBaileys();
         isWhatsAppRunning = false;
         await cleanupPreviousSocket();
         ensureDirectories();
@@ -287,25 +324,16 @@ async function startMickeyBot() {
 
         UI.banner();
 
-        const { version } = await fetchLatestBaileysVersion();
-        console.log(chalk.bgHex('#161B22').hex('#00D4FF').bold(' CORE ') + chalk.hex('#00D4FF')('  Engine'), chalk.greenBright(`Baileys v${version.join('.')}`));
-
-        const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
+        const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
         const hasSession = state.creds?.registered === true;
         console.log(chalk.bgHex('#161B22').hex('#7D5FFF').bold(' AUTH ') + chalk.hex('#7D5FFF')('  Security'), hasSession ? chalk.greenBright('Session Loaded ✓') : chalk.yellowBright('Waiting for authentication'));
 
-        const msgRetryCounterCache = new NodeCache({ stdTTL: 600, checkperiod: 120 });
-
-        const Mickey = makeWASocket({
-            version,
+        const sock = makeWASocket({
             logger: pinoLogger,
             printQRInTerminal: false,
-            browser: ["Ubuntu", "Chrome", "120.0.0.0"],
-            auth: {
-                creds: state.creds,
-                keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' }).child({ level: 'silent' }))
-            },
+            browser: Browsers.ubuntu('Chrome'),
+            auth: state,
             markOnlineOnConnect: true,
             syncFullHistory: false,
             generateHighQualityLinkPreview: true,
@@ -328,25 +356,13 @@ async function startMickeyBot() {
                     };
                 }
                 return message;
-            },
-            getMessage: async (key) => {
-                if (!key || !key.id) return undefined;
-                try {
-                    const jid = key.remoteJid || key.participant || key.sender || '';
-                    const altJids = [key.remoteJidAlt, key.participantAlt].filter(Boolean);
-                    if (typeof store.loadMessage === 'function') {
-                        const msg = await store.loadMessage(jid, key.id, altJids);
-                        return msg?.message || undefined;
-                    }
-                } catch (_) {}
-                return undefined;
-            },
-            msgRetryCounterCache
+            }
         });
 
-        whatsappBot = Mickey;
+        whatsappBot = sock;
+        const ev = sock.ev;
 
-        Mickey.ev.on("creds.update", () => {
+        ev.on("creds.update", () => {
             credentialSavePromise = credentialSavePromise
                 .catch(() => {})
                 .then(() => saveCreds())
@@ -357,104 +373,90 @@ async function startMickeyBot() {
 
         if (typeof store.bind === 'function') {
             try {
-                store.bind(Mickey.ev);
+                store.bind(ev);
             } catch (e) {
                 UI.warning(`Store bind skipped: ${e.message}`);
             }
         }
 
         // --- Message Handler with Decrypt Error Recovery ---
-        Mickey.ev.on("messages.upsert", chatUpdate => {
+        ev.on("messages.upsert", async (chatUpdate) => {
             const messages = Array.isArray(chatUpdate?.messages) ? chatUpdate.messages : [];
             inboundUpdateCount += messages.length;
             if (messages.length) {
                 lastInboundAt = Date.now();
                 lastInboundType = chatUpdate?.type || 'unknown';
             }
-            if (chatUpdate?.type !== 'notify') ignoredUpsertCount += messages.length;
+            if (chatUpdate?.type !== 'notify') {
+                ignoredUpsertCount += messages.length;
+                return;
+            }
 
-            for (const mek of messages) {
-                const messageUpdate = { ...chatUpdate, messages: [mek] };
-                void (async () => {
-                    const startedAt = Date.now();
-                    const chatId = mek?.key?.remoteJid || 'unknown';
-                    const messageId = mek?.key?.id || 'unknown';
-                    const timeoutWarning = setTimeout(() => {
-                        console.warn(`[Message Handler] Still processing after 30s (chat=${chatId}, message=${messageId}, type=${chatUpdate?.type || 'unknown'})`);
-                    }, 30000);
-                    timeoutWarning.unref?.();
+            for (const message of messages) {
+                const jid = message?.key?.remoteJid;
+                const messageId = message?.key?.id || 'unknown';
+                if (!message?.message || typeof jid !== 'string') continue;
+                if (jid === 'status@broadcast' || message.key?.fromMe || isDuplicateMessage(message)) continue;
 
-                    try {
-                        if (!mek?.message) return;
-
-                        if (isButtonResponse && isButtonResponse(mek)) {
-                            const buttonId = getButtonId && getButtonId(mek);
-                            if (buttonId && isCommandId && isCommandId(buttonId)) {
-                                const command = autoDetectButtonCommand && autoDetectButtonCommand(mek);
-                                if (command) {
-                                    mek.message.conversation = command;
-                                    mek.message.extendedTextMessage = null;
-                                    await handleMessages(Mickey, messageUpdate, true);
-                                    return;
-                                }
+                console.log(`[Message] Received notify (jid=${jid}, id=${messageId})`);
+                try {
+                    if (isButtonResponse && isButtonResponse(message)) {
+                        const buttonId = getButtonId && getButtonId(message);
+                        if (buttonId && isCommandId && isCommandId(buttonId)) {
+                            const command = autoDetectButtonCommand && autoDetectButtonCommand(message);
+                            if (command) {
+                                message.message.conversation = command;
+                                message.message.extendedTextMessage = null;
                             }
                         }
-
-                        if (mek.key?.remoteJid === "status@broadcast") {
-                            if (handleStatus) await handleStatus(Mickey, messageUpdate);
-                            return;
-                        }
-
-                        if (handleMessages) await handleMessages(Mickey, messageUpdate, true);
-                    } catch (err) {
-                        if (err?.message?.includes('storeMessage is not a function')) {
-                            console.log(chalk.red(`  [Message Handler] KOSA: storeMessage haipo kwenye lib/lightweight_store.js.`));
-                        } else if (err?.message?.includes('decrypt') || err?.message?.includes('session') || err?.message?.includes('No session')) {
-                            console.warn(`[Session] Decrypt error (chat=${chatId}, message=${messageId}): ${err?.message || err}`);
-                        } else {
-                            console.error(`[Message Handler] Failed (chat=${chatId}, message=${messageId}, type=${chatUpdate?.type || 'unknown'}):`, err?.stack || err);
-                        }
-                    } finally {
-                        clearTimeout(timeoutWarning);
-                        if (Date.now() - startedAt > 30000) {
-                            console.warn(`[Message Handler] Completed after ${Date.now() - startedAt}ms (chat=${chatId}, message=${messageId})`);
-                        }
                     }
-                })();
+
+                    await handleCommand(sock, message);
+                } catch (err) {
+                    console.error(`[Message Handler] Failed (jid=${jid}, id=${messageId}):`, err?.stack || err);
+                    try {
+                        await sock.sendMessage(jid, { text: 'Ujumbe umepokelewa, lakini haukuweza kuchakatwa.' });
+                    } catch (sendError) {
+                        console.error(`[Send Error] Failed to acknowledge message (jid=${jid}, id=${messageId}):`, sendError?.stack || sendError);
+                    }
+                }
             }
         });
 
         // --- Call Handler with Error Recovery ---
-        Mickey.ev.on("call", async (callData) => {
+        ev.on("call", async (callData) => {
             try {
-                if (handleAnticall) await handleAnticall(Mickey, { call: callData });
+                if (handleAnticall) await handleAnticall(sock, { call: callData });
             } catch (err) {
-                console.log(chalk.dim(`  [Call Handler] Error: ${err?.message?.substring(0, 40)}`));
+                console.error('[Call Handler] Failed:', err?.stack || err);
             }
         });
 
         // --- Group Participant Handler with Error Recovery ---
-        Mickey.ev.on("group-participants.update", async (update) => {
+        ev.on("group-participants.update", async (update) => {
             try {
-                if (handleGroupParticipantUpdate) await handleGroupParticipantUpdate(Mickey, update);
+                if (handleGroupParticipantUpdate) await handleGroupParticipantUpdate(sock, update);
             } catch (err) {
-                console.log(chalk.dim(`  [Group Update] Error: ${err?.message?.substring(0, 40)}`));
+                console.error('[Group Update] Failed:', err?.stack || err);
             }
         });
 
         // --- Error Event Handler ---
-        Mickey.ev.on("error", (err) => {
+        ev.on("error", (err) => {
             const msg = err?.message || String(err);
             if (msg.includes('decrypt') || msg.includes('no session') || msg.includes('No session')) {
-                console.log(chalk.dim(`  [Session Error] ${msg.substring(0, 60)}... (non-critical)`));
+                console.warn('[Session] Recoverable message/session error:', err?.stack || err);
             } else {
-                console.log(chalk.yellow(`  [Error] ${msg}`));
+                console.error('[Socket] Error event:', err?.stack || err);
             }
         });
 
         // --- Connection Handler ---
-        Mickey.ev.on("connection.update", async (update) => {
-            const { connection, lastDisconnect } = update;
+        ev.on("connection.update", async (update) => {
+            const { connection, lastDisconnect, qr } = update;
+
+            if (qr) UI.info('[QR] QR received; payload suppressed to protect authentication.');
+            if (connection === 'connecting') UI.info('[Connection] Connecting to WhatsApp...');
 
             if (connection === "open") {
                 isWhatsAppRunning = true;
@@ -467,13 +469,13 @@ async function startMickeyBot() {
                 const ramUsage = (process.memoryUsage().rss / 1024 / 1024).toFixed(2);
 
                 console.log(chalk.bgHex('#161B22').hex('#00D4FF').bold(' BOT METRICS '));
-                console.log(chalk.hex('#30363D')('  ├─ ') + chalk.hex('#C9D1D9')('User') + chalk.hex('#30363D')(' ─── ') + chalk.greenBright(Mickey.user?.id?.split(':')[0] || 'Unknown'));
+                console.log(chalk.hex('#30363D')('  ├─ ') + chalk.hex('#C9D1D9')('User') + chalk.hex('#30363D')(' ─── ') + chalk.greenBright(sock.user?.id || 'Unknown'));
                 console.log(chalk.hex('#30363D')('  ├─ ') + chalk.hex('#C9D1D9')('Memory') + chalk.hex('#30363D')(' ─ ') + chalk.yellowBright(`${ramUsage} MB`));
                 console.log(chalk.hex('#30363D')('  └─ ') + chalk.hex('#C9D1D9')('State') + chalk.hex('#30363D')(' ─── ') + chalk.greenBright('LIVE'));
                 UI.divider();
 
                 try {
-                    await MickeyHelper.handleConnection(Mickey, UI);
+                    await MickeyHelper.handleConnection(sock, UI);
                 } catch (e) {
                     UI.warning('Connection helper failed: ' + (e?.message || e));
                 }
@@ -490,39 +492,29 @@ async function startMickeyBot() {
 
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
                 const errorMessage = lastDisconnect?.error?.message || 'Unknown';
-
-                const isDecryptError = /decrypt|no session|session|bad mac/i.test(errorMessage);
-
-                if (isDecryptError) {
-                    UI.info(`Session error (recoverable): ${errorMessage.substring(0, 50)}...`);
-                    UI.warning('Session credentials and valid key files were preserved for reconnect.');
-                } else {
-                    UI.warning(`Link disrupted: ${errorMessage.substring(0, 60)}`);
-                }
+                UI.warning(`[Connection] Closed (status=${statusCode ?? 'unknown'}).`);
 
                 if (statusCode === DisconnectReason.loggedOut) {
-                    UI.error('Session structure revoked (Logged Out). Flashing memory...');
-                    clearSession();
-                    reconnectAttempts = 0;
-                    await scheduleReconnect(3000);
+                    UI.error('WhatsApp logged out. Removing revoked auth files before pairing again.');
+                    try {
+                        await fs.promises.rm(AUTH_DIR, { recursive: true, force: true });
+                        ensureDirectories();
+                        isPairing = false;
+                        pairingAttempts = 0;
+                        scheduleReconnect(3000, '[Retry] Starting a fresh pairing flow in 3s.');
+                    } catch (err) {
+                        console.error('[Auth] Could not clear revoked auth files:', err?.stack || err);
+                    }
                     return;
                 }
 
-                if (statusCode === DisconnectReason.connectionClosed || statusCode === DisconnectReason.connectionLost) {
-                    UI.info('Connection lost, attempting reconnect...');
+                if (statusCode === 406 || /not[ -]?acceptable/i.test(errorMessage)) {
+                    UI.warning('[Connection] not-acceptable is recoverable; keeping auth files and retrying.');
                 }
 
-                if (reconnectAttempts < 20) {
-                    const delayTime = Math.min(3000 + (reconnectAttempts * 1500), 45000);
-                    reconnectAttempts++;
-                    await scheduleReconnect(
-                        delayTime,
-                        chalk.cyan(`  🔄 [RECONNECT] Attempting re-entry in ${(delayTime / 1000).toFixed(1)}s... (${reconnectAttempts}/20)`)
-                    );
-                } else {
-                    UI.error('Max reconnection threshold reached. Manual restart mandatory.');
-                    process.exit(1);
-                }
+                const delayTime = Math.min(3000 * (2 ** Math.min(reconnectAttempts, 5)), 60000);
+                reconnectAttempts++;
+                scheduleReconnect(delayTime, `[Retry] Reconnecting in ${(delayTime / 1000).toFixed(0)}s (attempt ${reconnectAttempts}).`);
             }
         });
 
@@ -551,7 +543,7 @@ async function startMickeyBot() {
 
                 await delay(3000);
 
-                await Mickey.requestPairingCode(phoneNumber, "MICKDADY");
+                await sock.requestPairingCode(phoneNumber, "MICKDADY");
 
                 console.log('\n' + chalk.magenta.bold('  ┌────────────────────────────────────────────────────────┐'));
                 console.log(chalk.magenta.bold('  │') + chalk.bgMagenta.black.bold('              🔐 CUSTOM WHATSAPP PAIRING CODE             ') + chalk.magenta.bold('  │'));
@@ -565,8 +557,8 @@ async function startMickeyBot() {
                 UI.info('Waiting for authorization handshakes... (10-30s)');
 
                 keepAliveInterval = setInterval(() => {
-                    if (isWhatsAppRunning && typeof Mickey.sendPresenceUpdate === 'function') {
-                        void Mickey.sendPresenceUpdate('available').catch(() => {});
+                    if (isWhatsAppRunning && typeof sock.sendPresenceUpdate === 'function') {
+                        void sock.sendPresenceUpdate('available').catch(err => console.error('[Connection] Presence update failed:', err?.stack || err));
                         stopPairingTimers();
                     }
                 }, 5000);
@@ -578,23 +570,25 @@ async function startMickeyBot() {
             } catch (err) {
                 stopPairingTimers();
                 isPairing = false;
-                UI.error('Pairing pipeline blocked: ' + err.message);
+                console.error('[Pairing] Pairing request failed:', err?.stack || err);
+                UI.error('Pairing request failed; check the secure console and connection logs.');
                 if (pairingAttempts < 3) {
                     pairingAttempts++;
-                    await scheduleReconnect(5000);
+                    scheduleReconnect(5000, `[Retry] Pairing retry scheduled (${pairingAttempts}/3).`);
                 }
             }
         }
 
-        return Mickey;
+        return sock;
     } catch (err) {
-        UI.error('Critical exception detected: ' + err.message);
-        await scheduleReconnect(5000);
+        console.error('[Connection] Socket startup failed:', err?.stack || err);
+        UI.error('Socket startup failed; retry scheduled.');
+        scheduleReconnect(5000, '[Retry] Socket startup retry scheduled in 5s.');
         return whatsappBot;
     } finally {
         isStartingBot = false;
     }
-}
+};
 
 // ────────────────────────────────────────────────
 // KEEP ALIVE & MONITORING
@@ -602,7 +596,7 @@ async function startMickeyBot() {
 function startKeepAlive() {
     setInterval(() => {
         if (whatsappBot && isWhatsAppRunning && typeof whatsappBot.sendPresenceUpdate === 'function') {
-            void whatsappBot.sendPresenceUpdate('available').catch(() => {});
+            void whatsappBot.sendPresenceUpdate('available').catch(err => console.error('[Connection] Presence update failed:', err?.stack || err));
         }
 
         const status = isWhatsAppRunning ? chalk.greenBright('ONLINE') : chalk.redBright('OFFLINE');
@@ -614,20 +608,6 @@ function startKeepAlive() {
         console.log(chalk.hex('#30363D')('  ├─') + chalk.bgHex('#161B22').hex('#C9D1D9').bold(' MONITOR ') + chalk.hex('#30363D')('  status ') + status + chalk.hex('#30363D')('  •  RSS ') + chalk.yellowBright(`${ram} MB`) + chalk.hex('#30363D')('  •  Heap ') + chalk.yellowBright(`${heap} MB`));
         console.log(chalk.hex('#30363D')('  └─') + chalk.hex('#C9D1D9')(` inbound updates=${inboundUpdateCount}, ignored non-notify=${ignoredUpsertCount}, last=${lastInboundType} ${inboundAge}`));
 
-        // Ikiwa bot imeshapokea ujumbe angalau mara moja lakini imekaa kimya >= dakika 60 na haijafanya refresh ndani ya saa 1
-        const canRefreshStaleSocket =
-            isWhatsAppRunning &&
-            !isStartingBot &&
-            !isReconnecting &&
-            inboundAgeMs !== null &&
-            inboundAgeMs >= 60 * 60 * 1000 &&
-            (Date.now() - lastSocketRefreshAt) >= 60 * 60 * 1000;
-
-        if (canRefreshStaleSocket) {
-            lastSocketRefreshAt = Date.now();
-            UI.warning(`No inbound updates for ${Math.floor(inboundAgeMs / 60000)}m; refreshing WhatsApp socket...`);
-            void scheduleReconnect(1500);
-        }
     }, 5 * 60 * 1000);
 }
 
@@ -659,7 +639,7 @@ async function initializeBot() {
         UI.info('WhatsApp standalone operation active.');
     }
 
-    await startMickeyBot();
+    await startBot();
 
     process.on('SIGINT', async () => {
         console.log(chalk.yellow('\n  👋 Terminating bot processes...'));

@@ -400,13 +400,7 @@ function getType(msg = {}) {
 
 function getMessageSenderId(message) {
     const key = message?.key || {};
-    if (key.fromMe) {
-        return String(key.participant || key.remoteJid || '');
-    }
-    const primary = String(key.participant || key.remoteJid || '');
-    const alternate = String(key.participantAlt || key.remoteJidAlt || '');
-    if (primary.endsWith('@lid') && alternate && !alternate.endsWith('@lid')) return alternate;
-    return primary;
+    return String(key.participant || key.remoteJid || '');
 }
 
 function containsCatalog(obj, seen = new WeakSet()) {
@@ -1946,9 +1940,11 @@ We will process it and send you an update shortly.`
         const safeMessageId = messageUpdate?.messages?.[0]?.key?.id || 'unknown';
         console.error(`❌ Error in message handler (chat=${safeChatId || 'unknown'}, message=${safeMessageId}):`, error?.stack || error);
         if (safeChatId) {
-            await sock.sendMessage(safeChatId, {
-                text: `❌ Failed to process command: ${String(error?.message || error).slice(0, 300)}`
-            }).catch(console.error);
+            try {
+                await sock.sendMessage(safeChatId, { text: 'Ujumbe umepokelewa, lakini haukuweza kuchakatwa.' });
+            } catch (sendError) {
+                console.error(`[Main] Failed to acknowledge message (id=${safeMessageId}):`, sendError?.stack || sendError);
+            }
         }
     }
 }

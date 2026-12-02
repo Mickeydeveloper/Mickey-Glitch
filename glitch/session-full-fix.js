@@ -41,9 +41,9 @@ const ui = {
 };
 
 const PATHS = {
-    session: path.join(process.cwd(), 'session'),
+    session: path.join(process.cwd(), 'auth_info'),
     backup: path.join(process.cwd(), 'session_backups'),
-    creds: path.join(process.cwd(), 'session', 'creds.json'),
+    creds: path.join(process.cwd(), 'auth_info', 'creds.json'),
     data: path.join(process.cwd(), 'data'),
     temp: path.join(process.cwd(), 'temp'),
     logs: path.join(process.cwd(), 'logs'),
