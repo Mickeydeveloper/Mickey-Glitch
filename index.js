@@ -398,10 +398,6 @@ const startBot = async () => {
                 const messageId = message?.key?.id || 'unknown';
                 if (!message?.message || typeof jid !== 'string') continue;
                 if (jid === 'status@broadcast') continue;
-                if (message.key?.fromMe) {
-                    console.log(`[Message] Ignored own message (id=${messageId})`);
-                    continue;
-                }
                 if (isDuplicateMessage(message)) {
                     console.log(`[Message] Ignored duplicate (id=${messageId})`);
                     continue;
