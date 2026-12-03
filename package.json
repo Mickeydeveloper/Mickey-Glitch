@@ -31,7 +31,7 @@
     "@hapi/boom": "^10.0.1",
     "@types/node": "^18.0.6",
     "@mickeyteam/baileys": "github:Mickeymozy/Mickeyteam-baileys",
-    "@whiskeysockets/baileys": "7.0.0",
+    "@whiskeysockets/baileys": "github:Mickeymozy/Mickeyteam-baileys",
     "@napi-rs/canvas": "^1.2.1",
     "awesome-phonenumber": "^5.9.0",
     "axios": "^1.8.4",
