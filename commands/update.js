@@ -342,14 +342,18 @@ async function updateCommand(sock, chatId, message) {
                 `_📦 Mafaili: ${extracted} yameondolewa, ${result.updated} yamesasishwa_\n` +
                 `_🔖 Commit: ${sha.slice(0, 12)}_\n\n` +
                 '_🛡️ Session, database, settings na .env vimehifadhiwa._\n\n' +
-                '_⚠️ Restart bot ukiomba mabadiliko yasionekane mara moja._'
+                '_🔄 Bot ita-restart kiotomatiki ndani ya sekunde 5._'
         });
 
-        // No process.exit()
+        console.log('[MICKEY UPDATE] Restart scheduled in 5 seconds.');
+
+        setTimeout(() => {
+            console.log('[MICKEY UPDATE] Restarting process.');
+            process.exit(1);
+        }, 5000);
+
         // No automatic session deletion
         // No automatic WhatsApp logout
-
-        console.log('[MICKEY UPDATE] Bot process left running.');
 
     } catch (error) {
         console.error('[MICKEY UPDATE ERROR]', error);
