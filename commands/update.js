@@ -257,7 +257,7 @@ function applyUpdate(stageDir, projectDir, backupDir) {
 async function updateCommand(sock, chatId, message) {
     if (updateRunning) {
         return sock.sendMessage(chatId, {
-            text: '⏳ *Update nyingine inaendelea. Tafadhali subiri.*'
+            text: '_⏳ Update nyingine inaendelea. Subiri._'
         });
     }
 
@@ -283,12 +283,7 @@ async function updateCommand(sock, chatId, message) {
         });
 
         await sock.sendMessage(chatId, {
-            text:
-                '🚀 *MICKEY GLITCH UPDATE SYSTEM*\n\n' +
-                '📡 Connecting to GitHub...\n' +
-                '🔐 Protecting WhatsApp session...\n' +
-                '🛡️ Protecting database and settings...\n' +
-                '📦 Preparing safe update...'
+            text: '_🚀 MICKEY GLITCH UPDATE_\n\n_Inasafisha mabaki na kupakua sasisho..._'
         });
 
         fs.removeSync(workDir);
@@ -300,9 +295,8 @@ async function updateCommand(sock, chatId, message) {
 
         await sock.sendMessage(chatId, {
             text:
-                '📥 *Repository downloaded successfully!*\n\n' +
-                `🔖 Commit: ${sha.slice(0, 12)}\n` +
-                '📦 Extracting files safely...'
+                '_📥 Sasisho limepakuliwa_\n' +
+                `_🔖 Commit: ${sha.slice(0, 12)}_`
         });
 
         // Extract into temporary staging directory
@@ -344,25 +338,11 @@ async function updateCommand(sock, chatId, message) {
 
         await sock.sendMessage(chatId, {
             text:
-                '╭━━━〔 🚀 *MICKEY GLITCH UPDATE* 〕━━━╮\n' +
-                '┃\n' +
-                '┃  <escape>🟢</escape> *UPDATE SUCCESSFUL*\n' +
-                '┃\n' +
-                `┃  📦 Files extracted: ${extracted}\n` +
-                `┃  📝 Files updated: ${result.updated}\n` +
-                `┃  🔖 Commit: ${sha.slice(0, 12)}\n` +
-                '┃\n' +
-                '┃  🛡️ *PROTECTION STATUS*\n' +
-                '┃  ✓ WhatsApp session preserved\n' +
-                '┃  ✓ Database preserved\n' +
-                '┃  ✓ Settings preserved\n' +
-                '┃  ✓ .env preserved\n' +
-                '┃  ✓ Existing files not deleted\n' +
-                '┃\n' +
-                '╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n' +
-                '✅ Update imekamilika.\n\n' +
-                '⚠️ Restart ya process inaweza kuhitajika ili mabadiliko yote yaanze kufanya kazi. Tumia restart ya hosting panel au process manager.\n\n' +
-                '🔥 *MICKEY GLITCH TECHNOLOGY*'
+                '_✅ MICKEY GLITCH UPDATE COMPLETE_\n\n' +
+                `_📦 Mafaili: ${extracted} yameondolewa, ${result.updated} yamesasishwa_\n` +
+                `_🔖 Commit: ${sha.slice(0, 12)}_\n\n` +
+                '_🛡️ Session, database, settings na .env vimehifadhiwa._\n\n' +
+                '_⚠️ Restart bot ukiomba mabadiliko yasionekane mara moja._'
         });
 
         // No process.exit()
@@ -383,10 +363,9 @@ async function updateCommand(sock, chatId, message) {
 
         await sock.sendMessage(chatId, {
             text:
-                '❌ *MICKEY GLITCH UPDATE FAILED*\n\n' +
-                `Reason: ${error.message}\n\n` +
-                '🛡️ Existing session and protected files have not been intentionally deleted.\n\n' +
-                'Check hosting logs for more information.'
+                '_❌ UPDATE IMESHINDWA_\n\n' +
+                `_Sababu: ${error.message}_\n\n` +
+                '_🛡️ Faili zilizolindwa hazijafutwa. Angalia hosting logs._'
         }).catch(() => {});
 
     } finally {
