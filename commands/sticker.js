@@ -690,12 +690,32 @@ async function stickerCommand(sock, chatId, message) {
         }
 
         if (extractedAudio) {
-            // Raw custom audio-sticker protobufs are not reliably rendered by all
-            // WhatsApp/Baileys builds. Send a normal visible sticker instead.
-            await sock.sendMessage(chatId, {
-                sticker: finalBuffer
-            }, { quoted: messageToQuote });
-            console.log('[sticker] Audio/video sticker sent as a normal visible sticker.');
+            try {
+                const result = await sendAudioSticker(
+                    sock,
+                    chatId,
+                    audioStickerImage || finalBuffer,
+                    extractedAudio
+                );
+
+                const sentId = typeof result === 'string'
+                    ? result
+                    : result?.key?.id || result?.messageId || null;
+
+                if (sentId) {
+                    console.log('[sticker] Audio sticker relayed:', sentId);
+                } else {
+                    await sock.sendMessage(chatId, {
+                        sticker: finalBuffer
+                    }, { quoted: messageToQuote });
+                    console.log('[sticker] Audio sticker relay completed without ID; visible sticker fallback sent.');
+                }
+            } catch (audioStickerError) {
+                console.error('[sticker] Experimental audio sticker failed:', audioStickerError?.message || audioStickerError);
+                await sock.sendMessage(chatId, {
+                    sticker: finalBuffer
+                }, { quoted: messageToQuote });
+            }
         } else {
             await sock.sendMessage(chatId, {
                 sticker: finalBuffer
