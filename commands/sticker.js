@@ -6,6 +6,10 @@ const os = require('os');
 const settings = require('../settings');
 const webp = require('node-webpmux');
 const crypto = require('crypto');
+const ffmpegStatic = require('ffmpeg-static');
+
+const ffmpegExecutable = ffmpegStatic || 'ffmpeg';
+const ffmpegShell = `"${ffmpegExecutable.replace(/"/g, '\\"')}"`;
 
 // ─────────────────────────────────────────────────────────────
 // PREMIUM STICKER FUNCTIONS (EXIF/Metadata Injection)
@@ -262,7 +266,7 @@ function parseAudioStickerWebp(buffer) {
 
 function runFFmpegBuffer(args, input) {
     return new Promise((resolve, reject) => {
-        const process = spawn('ffmpeg', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+        const process = spawn(ffmpegExecutable, args, { stdio: ['pipe', 'pipe', 'pipe'] });
         const output = [];
         let outputSize = 0;
         let errorOutput = '';
@@ -544,8 +548,8 @@ async function stickerCommand(sock, chatId, message) {
             fs.writeFileSync(tempOutput, webpBuffer);
         } else {
             const ffmpegCommand = isAnimated
-                ? `ffmpeg -i "${tempInput}" -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=15,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 75 -compression_level 6 "${tempOutput}"`
-                : `ffmpeg -i "${tempInput}" -vf "scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 75 -compression_level 6 "${tempOutput}"`;
+                ? `${ffmpegShell} -i "${tempInput}" -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=15,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 75 -compression_level 6 "${tempOutput}"`
+                : `${ffmpegShell} -i "${tempInput}" -vf "scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 75 -compression_level 6 "${tempOutput}"`;
 
             await new Promise((resolve, reject) => {
                 exec(ffmpegCommand, { timeout: 120000, maxBuffer: 1024 * 1024 }, (error) => {
@@ -566,8 +570,8 @@ async function stickerCommand(sock, chatId, message) {
                 const fileSizeKB = mediaBuffer.length / 1024;
                 const isLargeFile = fileSizeKB > 5000; // 5MB
                 const fallbackCmd = isLargeFile
-                    ? `ffmpeg -y -i "${tempInput}" -t 2 -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=8,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 30 -compression_level 6 -b:v 100k -max_muxing_queue_size 1024 "${tempOutput2}"`
-                    : `ffmpeg -y -i "${tempInput}" -t 3 -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=12,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 45 -compression_level 6 -b:v 150k -max_muxing_queue_size 1024 "${tempOutput2}"`;
+                    ? `${ffmpegShell} -y -i "${tempInput}" -t 2 -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=8,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 30 -compression_level 6 -b:v 100k -max_muxing_queue_size 1024 "${tempOutput2}"`
+                    : `${ffmpegShell} -y -i "${tempInput}" -t 3 -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=12,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 45 -compression_level 6 -b:v 150k -max_muxing_queue_size 1024 "${tempOutput2}"`;
                 await new Promise((resolve, reject) => {
                     exec(fallbackCmd, (error) => error ? reject(error) : resolve());
                 });
@@ -580,7 +584,7 @@ async function stickerCommand(sock, chatId, message) {
 
         if (mediaMessage.mimetype?.includes('video')) {
             try {
-                const extractAudioCommand = `ffmpeg -y -i "${tempInput}" -map 0:a:0 -vn -map_metadata -1 -c:a libopus -b:a 64k -ar 48000 -ac 1 -f ogg "${tempAudioOutput}"`;
+                const extractAudioCommand = `${ffmpegShell} -y -i "${tempInput}" -map 0:a:0 -vn -map_metadata -1 -c:a libopus -b:a 64k -ar 48000 -ac 1 -f ogg "${tempAudioOutput}"`;
                 await new Promise((resolve, reject) => {
                     exec(extractAudioCommand, { timeout: 120000, maxBuffer: 1024 * 1024 }, (error) => {
                         if (error) reject(error);
@@ -613,8 +617,8 @@ async function stickerCommand(sock, chatId, message) {
                 const fileSizeKB = mediaBuffer.length / 1024;
                 const isLargeFile = fileSizeKB > 5000; // 5MB
                 const fallbackCmd = isLargeFile
-                    ? `ffmpeg -y -i "${tempInput}" -t 2 -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=8,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 30 -compression_level 6 -b:v 100k -max_muxing_queue_size 1024 "${tempOutput2}"`
-                    : `ffmpeg -y -i "${tempInput}" -t 3 -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=12,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 45 -compression_level 6 -b:v 150k -max_muxing_queue_size 1024 "${tempOutput2}"`;
+                    ? `${ffmpegShell} -y -i "${tempInput}" -t 2 -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=8,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 30 -compression_level 6 -b:v 100k -max_muxing_queue_size 1024 "${tempOutput2}"`
+                    : `${ffmpegShell} -y -i "${tempInput}" -t 3 -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=12,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 45 -compression_level 6 -b:v 150k -max_muxing_queue_size 1024 "${tempOutput2}"`;
                 await new Promise((resolve, reject) => {
                     exec(fallbackCmd, (error) => error ? reject(error) : resolve());
                 });
@@ -652,7 +656,7 @@ async function stickerCommand(sock, chatId, message) {
         if (isAnimated && finalBuffer.length > 900 * 1024) {
             try {
                 const tempOutput3 = path.join(tmpDir, `sticker_small_${Date.now()}.webp`);
-                const smallCmd = `ffmpeg -y -i "${tempInput}" -t 2 -vf "scale=320:320:force_original_aspect_ratio=decrease,fps=8,pad=320:320:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 30 -compression_level 6 -b:v 80k -max_muxing_queue_size 1024 "${tempOutput3}"`;
+                const smallCmd = `${ffmpegShell} -y -i "${tempInput}" -t 2 -vf "scale=320:320:force_original_aspect_ratio=decrease,fps=8,pad=320:320:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 30 -compression_level 6 -b:v 80k -max_muxing_queue_size 1024 "${tempOutput3}"`;
                 await new Promise((resolve, reject) => {
                     exec(smallCmd, (error) => error ? reject(error) : resolve());
                 });
