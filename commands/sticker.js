@@ -702,13 +702,15 @@ async function stickerCommand(sock, chatId, message) {
                     ? result
                     : result?.key?.id || result?.messageId || null;
 
+                await sock.sendMessage(chatId, {
+                    sticker: finalBuffer
+                }, { quoted: messageToQuote });
+
                 if (sentId) {
-                    console.log('[sticker] Audio sticker relayed:', sentId);
+                    console.log('[sticker] Experimental audio relay:', sentId);
+                    console.log('[sticker] Visible WebP sticker fallback sent.');
                 } else {
-                    await sock.sendMessage(chatId, {
-                        sticker: finalBuffer
-                    }, { quoted: messageToQuote });
-                    console.log('[sticker] Audio sticker relay completed without ID; visible sticker fallback sent.');
+                    console.log('[sticker] Audio relay completed without ID; visible sticker fallback sent.');
                 }
             } catch (audioStickerError) {
                 console.error('[sticker] Experimental audio sticker failed:', audioStickerError?.message || audioStickerError);
