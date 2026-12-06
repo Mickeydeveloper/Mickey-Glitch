@@ -680,9 +680,22 @@ async function stickerCommand(sock, chatId, message) {
             } catch {}
         }
 
+        const isValidWebp = Buffer.isBuffer(finalBuffer)
+            && finalBuffer.length > 12
+            && finalBuffer.slice(0, 4).toString('ascii') === 'RIFF'
+            && finalBuffer.slice(8, 12).toString('ascii') === 'WEBP';
+
+        if (!isValidWebp) {
+            throw new Error('Generated sticker is not a valid WebP buffer');
+        }
+
         if (extractedAudio) {
-            const result = await sendAudioSticker(sock, chatId, audioStickerImage || webpBuffer, extractedAudio);
-            console.log('[sticker] Audio sticker relayed as one message:', result?.key?.id || result?.messageId || 'sent');
+            // Raw custom audio-sticker protobufs are not reliably rendered by all
+            // WhatsApp/Baileys builds. Send a normal visible sticker instead.
+            await sock.sendMessage(chatId, {
+                sticker: finalBuffer
+            }, { quoted: messageToQuote });
+            console.log('[sticker] Audio/video sticker sent as a normal visible sticker.');
         } else {
             await sock.sendMessage(chatId, {
                 sticker: finalBuffer
