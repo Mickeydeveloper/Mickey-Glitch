@@ -15,12 +15,9 @@ const ffmpegShell = `"${ffmpegExecutable.replace(/"/g, '\\"')}"`;
 // PREMIUM STICKER FUNCTIONS (EXIF/Metadata Injection)
 // ─────────────────────────────────────────────────────────────
 
-/**
- * Build EXIF data for sticker metadata
- */
 function buildStickerExif(metadata) {
     const json = Buffer.from(JSON.stringify(metadata), 'utf-8');
-    
+
     const exif = Buffer.concat([
         Buffer.from([
             0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x41, 0x57,
@@ -30,80 +27,64 @@ function buildStickerExif(metadata) {
         Buffer.from([0x16, 0x00, 0x00, 0x00]),
         json
     ]);
-    
+
     exif.writeUInt32LE(json.length, 14);
     return exif;
 }
 
-/**
- * Create WebP chunk with proper formatting
- */
 function makeChunk(type, data) {
     const typeBuffer = Buffer.from(type);
     const sizeBuffer = Buffer.alloc(4);
     sizeBuffer.writeUInt32LE(data.length, 0);
-    
+
     const padding = data.length % 2 === 1 ? Buffer.from([0x00]) : Buffer.alloc(0);
-    
+
     return Buffer.concat([typeBuffer, sizeBuffer, data, padding]);
 }
 
-/**
- * Inject EXIF metadata into WebP sticker
- */
 function setWebpExif(webpBuffer, metadata) {
-    // Validate WebP header
     if (webpBuffer.slice(0, 4).toString() !== 'RIFF' || webpBuffer.slice(8, 12).toString() !== 'WEBP') {
         throw new Error('Invalid WEBP file.');
     }
-    
+
     const chunks = [];
     let offset = 12;
-    
-    // Parse existing chunks
+
     while (offset + 8 <= webpBuffer.length) {
         const type = webpBuffer.slice(offset, offset + 4).toString();
         const size = webpBuffer.readUInt32LE(offset + 4);
         const chunkStart = offset;
         const chunkEnd = offset + 8 + size + (size % 2);
-        
+
         if (chunkEnd > webpBuffer.length) break;
-        
-        // Skip existing EXIF chunk
+
         if (type !== 'EXIF') {
             chunks.push(webpBuffer.slice(chunkStart, chunkEnd));
         }
-        
+
         offset = chunkEnd;
     }
-    
-    // Add new EXIF chunk
+
     const exifPayload = buildStickerExif(metadata);
     const exifChunk = makeChunk('EXIF', exifPayload);
-    
+
     const body = Buffer.concat([...chunks, exifChunk]);
-    
-    // Build new RIFF header
+
     const header = Buffer.alloc(12);
     header.write('RIFF', 0);
     header.writeUInt32LE(body.length + 4, 4);
     header.write('WEBP', 8);
-    
+
     return Buffer.concat([header, body]);
 }
 
-/**
- * Download sticker buffer from message
- */
 async function downloadStickerBuffer(stickerMessage) {
     try {
         const stream = await downloadContentFromMessage(stickerMessage, 'sticker');
-        
         const chunks = [];
         for await (const chunk of stream) {
             chunks.push(chunk);
         }
-        
         return Buffer.concat(chunks);
     } catch (error) {
         console.error('[downloadStickerBuffer]', error?.message || error);
@@ -111,37 +92,28 @@ async function downloadStickerBuffer(stickerMessage) {
     }
 }
 
-// ─────────────────────────────────────────────────────────────
-// PREMIUM STICKER COMMAND (Inject EXIF/Metadata)
-// ─────────────────────────────────────────────────────────────
-
 async function stickerPremiumCommand(sock, chatId, message) {
     try {
-        const senderId = message?.key?.participant || message?.key?.remoteJid || '';
-        
-        // Get the quoted message
         const contextInfo = message.message?.extendedTextMessage?.contextInfo || message.quoted?.contextInfo || {};
         const quotedMessage = contextInfo.quotedMessage || message.quoted?.message || message.quoted;
         const stickerMessage = quotedMessage?.stickerMessage || quotedMessage?.message?.stickerMessage;
-        
+
         if (!stickerMessage) {
             await sock.sendMessage(chatId, { 
                 text: '✋ Reply to a regular WEBP sticker first.'
             }, { quoted: message });
             return;
         }
-        
+
         if (stickerMessage.mimetype !== 'image/webp') {
             await sock.sendMessage(chatId, {
                 text: '❌ Not a regular WEBP sticker. Animated/Lottie stickers need different handling.'
             }, { quoted: message });
             return;
         }
-        
-        // Download sticker buffer
+
         const stickerBuffer = await downloadStickerBuffer(stickerMessage);
-        
-        // Define premium metadata
+
         const metadata = {
             'sticker-pack-id': crypto.randomUUID(),
             'sticker-pack-name': settings.packname || '⚡ Mickey Glitch',
@@ -165,17 +137,14 @@ async function stickerPremiumCommand(sock, chatId, message) {
             'is-text-sticker': 1,
             'premium': 1
         };
-        
-        // Inject EXIF metadata
+
         const finalStickerBuffer = setWebpExif(stickerBuffer, metadata);
-        
-        // Prepare media for upload
+
         const media = await prepareWAMessageMedia(
             { sticker: finalStickerBuffer },
             { upload: sock.waUploadToServer }
         );
-        
-        // Build message content
+
         const msgContent = {
             messageContextInfo: {
                 limitSharingV2: {
@@ -193,20 +162,19 @@ async function stickerPremiumCommand(sock, chatId, message) {
                 isLottie: false
             }
         };
-        
-        // Generate and relay message
+
         const msg = await generateWAMessageFromContent(chatId, msgContent, {
             quoted: message,
             userJid: sock.user.id
         });
-        
+
         await sock.relayMessage(chatId, msg.message, {
             messageId: msg.key.id
         });
-        
+
         console.log('[sticker-premium] ✅ Sticker metadata injected and sent');
         return true;
-        
+
     } catch (error) {
         console.error('[sticker-premium]', error?.message || error);
         await sock.sendMessage(chatId, {
@@ -215,6 +183,10 @@ async function stickerPremiumCommand(sock, chatId, message) {
         return false;
     }
 }
+
+// ─────────────────────────────────────────────────────────────
+// AUDIO STICKER HELPERS (iEnz-based)
+// ─────────────────────────────────────────────────────────────
 
 const audioStickerVarint = (value) => {
     const bytes = [];
@@ -382,21 +354,27 @@ async function uploadAudioStickerMedia(sock, plain, kind) {
     }
 }
 
+/**
+ * ✅ CORE: Send audio sticker using protobuf field 134
+ * Based on iEnz's WhatsApp Audio Sticker technique
+ */
 async function sendAudioSticker(sock, chatId, stickerBuffer, audioBuffer) {
     if (!proto?.Message?.encode || !proto?.Message?.AudioMessage || !proto?.Message?.StickerMessage) {
         throw new Error('The installed Baileys build does not expose the required message protobuf types');
     }
 
-    const webp = parseAudioStickerWebp(stickerBuffer);
+    const webpInfo = parseAudioStickerWebp(stickerBuffer);
     const [audioUpload, stickerUpload] = await Promise.all([
         uploadAudioStickerMedia(sock, audioBuffer, 'audio'),
         uploadAudioStickerMedia(sock, stickerBuffer, 'sticker'),
     ]);
+
     const mediaDomainInfo = (mediaKey) => audioStickerLengthDelimited(74, Buffer.concat([
         Buffer.from([0x08, 0x01]),
         audioStickerLengthDelimited(2, mediaKey),
     ]));
 
+    // Build audio message
     const audioMessage = Buffer.concat([
         Buffer.from(proto.Message.AudioMessage.encode(proto.Message.AudioMessage.create({
             url: audioUpload.url,
@@ -410,6 +388,8 @@ async function sendAudioSticker(sock, chatId, stickerBuffer, audioBuffer) {
         })).finish()),
         audioStickerLengthDelimited(17, mediaDomainInfo(audioUpload.mediaKey)),
     ]);
+
+    // Build sticker message
     const stickerMessage = Buffer.concat([
         Buffer.from(proto.Message.StickerMessage.encode(proto.Message.StickerMessage.create({
             url: stickerUpload.url,
@@ -417,12 +397,12 @@ async function sendAudioSticker(sock, chatId, stickerBuffer, audioBuffer) {
             fileEncSha256: stickerUpload.fileEncSha256,
             mediaKey: stickerUpload.mediaKey,
             mimetype: 'image/webp',
-            height: webp.height,
-            width: webp.width,
+            height: webpInfo.height,
+            width: webpInfo.width,
             directPath: stickerUpload.directPath,
             fileLength: stickerUpload.fileLength,
             mediaKeyTimestamp: stickerUpload.mediaKeyTimestamp,
-            isAnimated: webp.isAnimated,
+            isAnimated: webpInfo.isAnimated,
             stickerSentTs: Date.now(),
         })).finish()),
         audioStickerLengthDelimited(17, Buffer.concat([
@@ -430,16 +410,20 @@ async function sendAudioSticker(sock, chatId, stickerBuffer, audioBuffer) {
             audioStickerLengthDelimited(82, audioStickerVarint(13001)),
         ])),
     ]);
+
+    // Build future-proof body (field 134)
     const rawFieldBody = audioStickerLengthDelimited(1, audioStickerLengthDelimited(26, Buffer.concat([
         stickerMessage,
         audioStickerLengthDelimited(26, audioMessage),
     ])));
+
     const rawFields = Symbol('audioStickerRawFields');
     const payload = proto.Message.create({
         messageContextInfo: { messageSecret: crypto.randomBytes(32) },
     });
     payload[rawFields] = [[134, rawFieldBody]];
 
+    // Patch encode to inject field 134
     const originalEncode = proto.Message.encode;
     proto.Message.encode = function encodeWithAudioStickerFields(message, writer) {
         const encoded = originalEncode.call(this, message, writer);
@@ -458,17 +442,16 @@ async function sendAudioSticker(sock, chatId, stickerBuffer, audioBuffer) {
     }
 }
 
+// ─────────────────────────────────────────────────────────────
+// MAIN STICKER COMMAND
+// ─────────────────────────────────────────────────────────────
 
 async function stickerCommand(sock, chatId, message) {
-    // The message that will be quoted in the reply.
     const messageToQuote = message;
-    
-    // The message object that contains the media to be downloaded.
-    let targetMessage = message;
 
-    // If the message is a reply, the target media is in the quoted message.
+    // Detect if replying to quoted message
+    let targetMessage = message;
     if (message.message?.extendedTextMessage?.contextInfo?.quotedMessage) {
-        // We need to build a new message object for downloadMediaMessage to work correctly.
         const quotedInfo = message.message.extendedTextMessage.contextInfo;
         targetMessage = {
             key: {
@@ -485,7 +468,9 @@ async function stickerCommand(sock, chatId, message) {
 
     if (!mediaMessage) {
         await sock.sendMessage(chatId, { 
-            text: 'Reply to an image/video with .sticker, or reply to audio to create an audio sticker.'
+            text: '📌 Reply to an image/video/audio with .sticker\n\n' +
+                  '• Reply to audio → audio sticker\n' +
+                  '• Reply to image/video → regular sticker'
         },{ quoted: messageToQuote });
         return;
     }
@@ -504,33 +489,32 @@ async function stickerCommand(sock, chatId, message) {
 
         if (!mediaBuffer) {
             await sock.sendMessage(chatId, { 
-                text: 'Failed to download media. Please try again.'
+                text: '❌ Failed to download media. Please try again.'
             });
             return;
         }
 
-        // Create temp directory if it doesn't exist
         const tmpDir = path.join(process.cwd(), 'tmp');
         if (!fs.existsSync(tmpDir)) {
             fs.mkdirSync(tmpDir, { recursive: true });
         }
 
-        // Generate temp file paths
         const tempId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
         tempInput = path.join(tmpDir, `temp_${tempId}`);
         tempOutput = path.join(tmpDir, `sticker_${tempId}.webp`);
         tempAudioOutput = path.join(tmpDir, `sticker_audio_${tempId}.ogg`);
 
-        // Write media to temp file
         fs.writeFileSync(tempInput, mediaBuffer);
 
-        // Check if media is animated (GIF or video)
         const isAnimated = !isAudioInput && (mediaMessage.mimetype?.includes('gif') || 
                           mediaMessage.mimetype?.includes('video') || 
                           mediaMessage.seconds > 0);
 
         let webpBuffer;
+
+        // ── AUDIO INPUT → BUILD AUDIO STICKER ──
         if (isAudioInput) {
+            // 1. Convert audio to Opus/Ogg
             extractedAudio = await runFFmpegBuffer([
                 '-v', 'error',
                 '-i', 'pipe:0',
@@ -543,10 +527,13 @@ async function stickerCommand(sock, chatId, message) {
                 '-f', 'ogg',
                 'pipe:1',
             ], mediaBuffer);
+
+            // 2. Create cover image from waveform
             webpBuffer = await createAudioStickerImage(extractedAudio);
             audioStickerImage = webpBuffer;
             fs.writeFileSync(tempOutput, webpBuffer);
         } else {
+            // ── IMAGE/VIDEO INPUT → REGULAR STICKER ──
             const ffmpegCommand = isAnimated
                 ? `${ffmpegShell} -i "${tempInput}" -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=15,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 75 -compression_level 6 "${tempOutput}"`
                 : `${ffmpegShell} -i "${tempInput}" -vf "scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 75 -compression_level 6 "${tempOutput}"`;
@@ -562,13 +549,12 @@ async function stickerCommand(sock, chatId, message) {
             webpBuffer = fs.readFileSync(tempOutput);
         }
 
-        // If animated and output is too large, re-encode with harsher settings similar to stickercrop
+        // Fallback re-encode if animated & too large
         if (isAnimated && webpBuffer.length > 1000 * 1024) {
             try {
                 const tempOutput2 = path.join(tmpDir, `sticker_fallback_${Date.now()}.webp`);
-                // Detect large source to decide compression level
                 const fileSizeKB = mediaBuffer.length / 1024;
-                const isLargeFile = fileSizeKB > 5000; // 5MB
+                const isLargeFile = fileSizeKB > 5000;
                 const fallbackCmd = isLargeFile
                     ? `${ffmpegShell} -y -i "${tempInput}" -t 2 -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=8,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 30 -compression_level 6 -b:v 100k -max_muxing_queue_size 1024 "${tempOutput2}"`
                     : `${ffmpegShell} -y -i "${tempInput}" -t 3 -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=12,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 45 -compression_level 6 -b:v 150k -max_muxing_queue_size 1024 "${tempOutput2}"`;
@@ -582,6 +568,7 @@ async function stickerCommand(sock, chatId, message) {
             } catch {}
         }
 
+        // Extract audio from video (for video audio sticker)
         if (mediaMessage.mimetype?.includes('video')) {
             try {
                 const extractAudioCommand = `${ffmpegShell} -y -i "${tempInput}" -map 0:a:0 -vn -map_metadata -1 -c:a libopus -b:a 64k -ar 48000 -ac 1 -f ogg "${tempAudioOutput}"`;
@@ -606,53 +593,30 @@ async function stickerCommand(sock, chatId, message) {
                 console.info('[sticker] Could not build video audio-sticker payload:', audioError?.message || audioError);
             }
         }
-        // Read the WebP file
-        webpBuffer = fs.readFileSync(tempOutput);
 
-        // If animated and output is too large, re-encode with harsher settings similar to stickercrop
-        if (isAnimated && webpBuffer.length > 1000 * 1024) {
-            try {
-                const tempOutput2 = path.join(tmpDir, `sticker_fallback_${Date.now()}.webp`);
-                // Detect large source to decide compression level
-                const fileSizeKB = mediaBuffer.length / 1024;
-                const isLargeFile = fileSizeKB > 5000; // 5MB
-                const fallbackCmd = isLargeFile
-                    ? `${ffmpegShell} -y -i "${tempInput}" -t 2 -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=8,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 30 -compression_level 6 -b:v 100k -max_muxing_queue_size 1024 "${tempOutput2}"`
-                    : `${ffmpegShell} -y -i "${tempInput}" -t 3 -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=12,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 45 -compression_level 6 -b:v 150k -max_muxing_queue_size 1024 "${tempOutput2}"`;
-                await new Promise((resolve, reject) => {
-                    exec(fallbackCmd, (error) => error ? reject(error) : resolve());
-                });
-                if (fs.existsSync(tempOutput2)) {
-                    webpBuffer = fs.readFileSync(tempOutput2);
-                    try { fs.unlinkSync(tempOutput2); } catch {}
-                }
-            } catch {}
-        }
+        // Re-read webp buffer (in case fallback overwrote)
+        webpBuffer = fs.readFileSync(tempOutput);
 
         // Add metadata using webpmux
         const img = new webp.Image();
         await img.load(webpBuffer);
 
-        // Create metadata
         const json = {
             'sticker-pack-id': crypto.randomBytes(32).toString('hex'),
             'sticker-pack-name': settings.packname || 'ʟᴏꜰᴛ☠',
             'emojis': ['☀️']
         };
 
-        // Create exif buffer
         const exifAttr = Buffer.from([0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x41, 0x57, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00]);
         const jsonBuffer = Buffer.from(JSON.stringify(json), 'utf8');
         const exif = Buffer.concat([exifAttr, jsonBuffer]);
         exif.writeUIntLE(jsonBuffer.length, 14, 4);
 
-        // Set the exif data
         img.exif = exif;
 
-        // Get the final buffer with metadata
         let finalBuffer = await img.save(null);
 
-        // Final safety: if still too large, make a tiny 320/256px pass
+        // Final safety
         if (isAnimated && finalBuffer.length > 900 * 1024) {
             try {
                 const tempOutput3 = path.join(tmpDir, `sticker_small_${Date.now()}.webp`);
@@ -689,8 +653,12 @@ async function stickerCommand(sock, chatId, message) {
             throw new Error('Generated sticker is not a valid WebP buffer');
         }
 
+        // ────────────────────────────────────────
+        // SEND STICKER (audio or normal)
+        // ────────────────────────────────────────
         if (extractedAudio) {
             try {
+                // Try audio sticker via iEnz technique
                 const result = await sendAudioSticker(
                     sock,
                     chatId,
@@ -702,18 +670,17 @@ async function stickerCommand(sock, chatId, message) {
                     ? result
                     : result?.key?.id || result?.messageId || null;
 
+                console.log(`[sticker] ✅ Audio sticker sent (id: ${sentId || 'unknown'})`);
+
+                // Also send visible WebP fallback
                 await sock.sendMessage(chatId, {
                     sticker: finalBuffer
                 }, { quoted: messageToQuote });
 
-                if (sentId) {
-                    console.log('[sticker] Experimental audio relay:', sentId);
-                    console.log('[sticker] Visible WebP sticker fallback sent.');
-                } else {
-                    console.log('[sticker] Audio relay completed without ID; visible sticker fallback sent.');
-                }
+                console.log('[sticker] Visible WebP sticker fallback sent.');
             } catch (audioStickerError) {
-                console.error('[sticker] Experimental audio sticker failed:', audioStickerError?.message || audioStickerError);
+                console.error('[sticker] Audio sticker failed:', audioStickerError?.message || audioStickerError);
+                // Fallback to normal sticker
                 await sock.sendMessage(chatId, {
                     sticker: finalBuffer
                 }, { quoted: messageToQuote });
@@ -724,7 +691,7 @@ async function stickerCommand(sock, chatId, message) {
             }, { quoted: messageToQuote });
         }
 
-        // Cleanup temp files
+        // Cleanup
         try {
             for (const tempFile of [tempInput, tempOutput, tempAudioOutput]) {
                 if (tempFile && fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
@@ -743,7 +710,7 @@ async function stickerCommand(sock, chatId, message) {
             }
         }
         await sock.sendMessage(chatId, { 
-            text: 'Failed to create sticker! Try again later.'
+            text: '❌ Failed to create sticker! Try again later.'
         });
     }
 }
@@ -756,10 +723,10 @@ module.exports = stickerCommand;
 module.exports.name = 'sticker';
 module.exports.aliases = ['s', 'stick'];
 module.exports.category = 'converter';
-module.exports.desc = 'Convert image/video to sticker and embed video or quoted audio';
+module.exports.desc = 'Convert image/video/audio to sticker (audio → audio sticker)';
 module.exports.description = module.exports.desc;
 module.exports.execute = stickerCommand;
 
-// Premium sticker command (inject metadata)
+// Premium sticker command
 module.exports.stickerPremium = stickerPremiumCommand;
 module.exports.stickerPremiumCommand = stickerPremiumCommand;
