@@ -654,37 +654,25 @@ async function stickerCommand(sock, chatId, message) {
         }
 
         // ────────────────────────────────────────
-        // SEND STICKER (audio or normal)
+        // SEND STICKER (combined audio or normal)
         // ────────────────────────────────────────
         if (extractedAudio) {
-            try {
-                const result = await sendAudioSticker(
-                    sock,
-                    chatId,
-                    audioStickerImage || finalBuffer,
-                    extractedAudio
-                );
+            const result = await sendAudioSticker(
+                sock,
+                chatId,
+                audioStickerImage || finalBuffer,
+                extractedAudio
+            );
 
-                const sentId = typeof result === 'string'
-                    ? result
-                    : result?.key?.id || result?.messageId || null;
+            const sentId = typeof result === 'string'
+                ? result
+                : result?.key?.id || result?.messageId || null;
 
-                console.log(`[sticker] ✅ Audio sticker relay attempted (id: ${sentId || 'unknown'})`);
-            } catch (audioStickerError) {
-                console.error('[sticker] Audio sticker relay failed:', audioStickerError?.message || audioStickerError);
+            if (!sentId) {
+                throw new Error('Combined audio sticker relay returned no message ID');
             }
 
-            await sock.sendMessage(chatId, {
-                sticker: finalBuffer
-            }, { quoted: messageToQuote });
-
-            await sock.sendMessage(chatId, {
-                audio: extractedAudio,
-                mimetype: 'audio/ogg; codecs=opus',
-                ptt: false
-            }, { quoted: messageToQuote });
-
-            console.log('[sticker] Visible sticker and audio sent.');
+            console.log(`[sticker] ✅ Combined audio sticker sent (id: ${sentId})`);
         } else {
             await sock.sendMessage(chatId, {
                 sticker: finalBuffer

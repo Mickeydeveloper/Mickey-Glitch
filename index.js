@@ -35,7 +35,7 @@ try {
 // ────────────────────────────────────────────────
 // LOGGER - SILENT FOR CLEAN CONSOLE
 // ────────────────────────────────────────────────
-const pinoLogger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'warn' });
+const pinoLogger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'error' });
 const originalConsoleLog = console.log.bind(console);
 const sensitiveSessionLogPattern = /closing (?:open )?session|sessionentry\s*\{/i;
 
@@ -388,7 +388,8 @@ const startBot = async () => {
                 lastInboundAt = Date.now();
                 lastInboundType = chatUpdate?.type || 'unknown';
             }
-            if (chatUpdate?.type !== 'notify') {
+            const upsertType = chatUpdate?.type;
+            if (upsertType !== 'notify' && upsertType !== 'append') {
                 ignoredUpsertCount += messages.length;
                 return;
             }
@@ -398,6 +399,22 @@ const startBot = async () => {
                 const messageId = message?.key?.id || 'unknown';
                 if (!message?.message || typeof jid !== 'string') continue;
                 if (jid === 'status@broadcast') continue;
+
+                if (upsertType === 'append') {
+                    const rawTimestamp = Number(message?.messageTimestamp);
+                    const timestampSeconds = Number.isFinite(rawTimestamp) && rawTimestamp > 1_000_000_000_000
+                        ? Math.floor(rawTimestamp / 1000)
+                        : rawTimestamp;
+                    const messageAgeSeconds = timestampSeconds
+                        ? Math.floor(Date.now() / 1000) - timestampSeconds
+                        : Infinity;
+
+                    if (!Number.isFinite(timestampSeconds) || messageAgeSeconds < -30 || messageAgeSeconds > 180) {
+                        ignoredUpsertCount++;
+                        continue;
+                    }
+                }
+
                 if (isDuplicateMessage(message)) {
                     console.log(`[Message] Ignored duplicate (id=${messageId})`);
                     continue;

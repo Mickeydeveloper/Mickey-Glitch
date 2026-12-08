@@ -44,7 +44,6 @@ global.OPENAI_CONFIG = {
 
 module.exports = {
     WARN_COUNT: 3,
-    PAYMENT_CONFIG,
     domain: global.domain,
     plta: global.plta,
     eggs: global.eggs,
