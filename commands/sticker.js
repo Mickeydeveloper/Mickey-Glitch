@@ -658,7 +658,6 @@ async function stickerCommand(sock, chatId, message) {
         // ────────────────────────────────────────
         if (extractedAudio) {
             try {
-                // Try audio sticker via iEnz technique
                 const result = await sendAudioSticker(
                     sock,
                     chatId,
@@ -670,21 +669,22 @@ async function stickerCommand(sock, chatId, message) {
                     ? result
                     : result?.key?.id || result?.messageId || null;
 
-                console.log(`[sticker] ✅ Audio sticker sent (id: ${sentId || 'unknown'})`);
-
-                // Also send visible WebP fallback
-                await sock.sendMessage(chatId, {
-                    sticker: finalBuffer
-                }, { quoted: messageToQuote });
-
-                console.log('[sticker] Visible WebP sticker fallback sent.');
+                console.log(`[sticker] ✅ Audio sticker relay attempted (id: ${sentId || 'unknown'})`);
             } catch (audioStickerError) {
-                console.error('[sticker] Audio sticker failed:', audioStickerError?.message || audioStickerError);
-                // Fallback to normal sticker
-                await sock.sendMessage(chatId, {
-                    sticker: finalBuffer
-                }, { quoted: messageToQuote });
+                console.error('[sticker] Audio sticker relay failed:', audioStickerError?.message || audioStickerError);
             }
+
+            await sock.sendMessage(chatId, {
+                sticker: finalBuffer
+            }, { quoted: messageToQuote });
+
+            await sock.sendMessage(chatId, {
+                audio: extractedAudio,
+                mimetype: 'audio/ogg; codecs=opus',
+                ptt: false
+            }, { quoted: messageToQuote });
+
+            console.log('[sticker] Visible sticker and audio sent.');
         } else {
             await sock.sendMessage(chatId, {
                 sticker: finalBuffer
