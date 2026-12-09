@@ -1,11 +1,39 @@
+const axios = require('axios');
+const yts = require('yt-search');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const { proto } = require('@whiskeysockets/baileys');
 
-// ────────────────────────────────────────────────
-// BOT METADATA (verification - static from sample)
-// ────────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════
+// YOUTUBE AUDIO APIs (from play.js)
+// ═══════════════════════════════════════════════════════════
+const AUDIO_APIS = [
+    { name: 'apiziaul-ytmp3', url: 'https://apiziaul.vercel.app/api/downloader/ytmp3', paramKey: 'url' },
+    { name: 'apiziaul-playmp3', url: 'https://apiziaul.vercel.app/api/downloader/ytplaymp3', paramKey: 'query' },
+    { name: 'nexray-savetube', url: 'https://api.nexray.eu.cc/downloader/savetube', paramKey: 'url', quality: 'mp3' },
+    { name: 'nexray-ytmp3', url: 'https://api.nexray.eu.cc/downloader/ytmp3', paramKey: 'url' },
+    { name: 'nexray-v1', url: 'https://api.nexray.eu.cc/downloader/v1/ytmp3', paramKey: 'url' }
+];
+
+const AUDIO_TIMEOUT_MS = 45000;
+const DOWNLOAD_TIMEOUT_MS = 120000;
+
+const AXIOS_DEFAULTS = {
+    timeout: AUDIO_TIMEOUT_MS,
+    headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        accept: '*/*'
+    }
+};
+
+const audioCache = new Map();
+const CACHE_DURATION = 10 * 60 * 1000;
+
+// ═══════════════════════════════════════════════════════════
+// BOT VERIFICATION METADATA (from sample)
+// ═══════════════════════════════════════════════════════════
 const BOT_VERIFICATION_METADATA = {
     verificationMetadata: {
         proofs: [
@@ -22,16 +50,200 @@ const BOT_VERIFICATION_METADATA = {
     }
 };
 
-// ────────────────────────────────────────────────
-// MEDIA UPLOAD HELPER (encrypt + upload via Baileys)
-// ────────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════
+// HELPER: YouTube URL detection & ID extraction
+// ═══════════════════════════════════════════════════════════
+function isYouTubeUrl(value = '') {
+    if (!value) return false;
+    return /(?:youtu\.be\/|youtube\.com\/watch\?v=|youtube\.com\/shorts\/|youtube\.com\/embed\/)/i.test(value);
+}
+
+function extractYoutubeVideoId(ytUrl) {
+    if (!ytUrl) return '';
+    if (ytUrl.includes('youtu.be/')) {
+        const after = ytUrl.split('youtu.be/')[1];
+        return after.split('?')[0].split('&')[0].trim();
+    }
+    if (ytUrl.includes('youtube.com')) {
+        try {
+            const url = new URL(ytUrl);
+            if (url.searchParams.get('v')) return url.searchParams.get('v');
+            const pathParts = url.pathname.split('/').filter(Boolean);
+            if (pathParts[0] === 'shorts' && pathParts[1]) return pathParts[1];
+        } catch {
+            const match = ytUrl.match(/[?&]v=([^&]+)/i) || ytUrl.match(/\/shorts\/([^/?]+)/i);
+            if (match && match[1]) return match[1];
+        }
+    }
+    return '';
+}
+
+function wait(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// ═══════════════════════════════════════════════════════════
+// YOUTUBE SEARCH + DOWNLOAD (from play.js)
+// ═══════════════════════════════════════════════════════════
+async function searchYoutubeSong(query) {
+    const search = await yts(query);
+    const videos = search?.videos || [];
+    if (!videos.length) throw new Error('No YouTube result found');
+    const first = videos[0];
+    return {
+        url: first.url,
+        title: first.title,
+        thumbnail: first.thumbnail,
+        author: first.author?.name || 'Unknown',
+        duration: first.timestamp || 'Unknown',
+        views: first.views || 0
+    };
+}
+
+async function downloadAudioBuffer(downloadUrl, retries = 3) {
+    for (let attempt = 1; attempt <= retries; attempt++) {
+        try {
+            const response = await axios.get(downloadUrl, {
+                timeout: DOWNLOAD_TIMEOUT_MS,
+                responseType: 'arraybuffer',
+                maxRedirects: 15,
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                    Accept: 'audio/mpeg,audio/mp4,audio/flac,*/*;q=0.8',
+                    Referer: 'https://www.youtube.com/',
+                    'Accept-Encoding': 'gzip, deflate, br'
+                },
+                validateStatus: (status) => status >= 200 && status < 500
+            });
+            if (response.data && response.data.length > 1000) {
+                const buffer = Buffer.from(response.data);
+                const contentType = String(response.headers?.['content-type'] || '').toLowerCase();
+                const preview = buffer.subarray(0, 100).toString('utf8').trim().toLowerCase();
+                const isHtml = contentType.includes('text/html') || preview.startsWith('<!doctype') || preview.startsWith('<html');
+                if (!isHtml) return buffer;
+            }
+            if (attempt < retries) await wait(1000 * attempt);
+        } catch (err) {
+            if (attempt === retries) throw err;
+            await wait(1000 * attempt);
+        }
+    }
+    throw new Error('Failed to download audio');
+}
+
+async function fetchFromMultipleAPIs(videoId, youtubeUrl) {
+    const promises = AUDIO_APIS.map(async (apiConfig) => {
+        for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+                const params = new URLSearchParams();
+                params.append(apiConfig.paramKey, youtubeUrl);
+                if (apiConfig.quality) params.append('quality', apiConfig.quality);
+                const apiUrl = `${apiConfig.url}?${params.toString()}`;
+                const response = await axios.get(apiUrl, { ...AXIOS_DEFAULTS, timeout: AUDIO_TIMEOUT_MS });
+                if (response.data) {
+                    return { apiName: apiConfig.name, api: apiConfig.url, response: response.data, success: true, config: apiConfig };
+                }
+            } catch (err) {
+                if (attempt < 2) await wait(1000);
+            }
+        }
+        return { apiName: apiConfig.name, api: apiConfig.url, success: false };
+    });
+    const results = await Promise.allSettled(promises);
+    return results
+        .filter((result) => result.status === 'fulfilled' && result.value.success)
+        .map((result) => result.value);
+}
+
+function parseAudioResponse(apiResult) {
+    const data = apiResult?.response;
+    const resultData = data?.result || data?.data || data;
+    if (!resultData || typeof resultData !== 'object') return null;
+
+    let downloadUrl, title = 'Unknown Title', thumbnail = '', quality = '128kbps', duration = 'Unknown';
+
+    if (apiResult.apiName.startsWith('apiziaul')) {
+        downloadUrl = resultData.downloadUrl || resultData.url;
+        title = resultData.title || title;
+        thumbnail = resultData.thumbnail || '';
+        quality = resultData.quality || quality;
+        duration = resultData.duration || duration;
+    } else if (apiResult.apiName === 'nexray-savetube') {
+        downloadUrl = resultData.url || resultData.downloadUrl;
+        title = resultData.title || title;
+        thumbnail = resultData.thumbnail || '';
+        quality = resultData.quality ? `${resultData.quality}kbps` : quality;
+        duration = resultData.duration || duration;
+    } else {
+        downloadUrl = resultData.downloadUrl || resultData.url || resultData.download_link;
+        title = resultData.title || resultData.name || title;
+        thumbnail = resultData.thumbnail || resultData.thumb || '';
+        quality = resultData.quality || resultData.bitrate || quality;
+        duration = typeof resultData.duration === 'number'
+            ? `${Math.floor(resultData.duration / 60)}:${String(resultData.duration % 60).padStart(2, '0')}`
+            : resultData.duration || duration;
+    }
+
+    return typeof downloadUrl === 'string' && /^https?:\/\//i.test(downloadUrl)
+        ? { downloadUrl, title, thumbnail, quality, duration }
+        : null;
+}
+
+async function getYoutubeAudio(ytUrl) {
+    const videoId = extractYoutubeVideoId(ytUrl);
+    if (!videoId) throw new Error('Invalid YouTube URL');
+
+    const cached = audioCache.get(videoId);
+    if (cached && Date.now() - cached.timestamp < CACHE_DURATION) {
+        return cached.data;
+    }
+
+    const results = await fetchFromMultipleAPIs(videoId, ytUrl);
+    if (!results.length) throw new Error('All API sources failed');
+
+    let selectedResult, parsedAudio, buffer;
+    for (const apiResult of results) {
+        const candidate = parseAudioResponse(apiResult);
+        if (!candidate) continue;
+        try {
+            const candidateBuffer = await downloadAudioBuffer(candidate.downloadUrl);
+            selectedResult = apiResult;
+            parsedAudio = candidate;
+            buffer = candidateBuffer;
+            break;
+        } catch (error) {
+            console.warn(`⚠️ ${apiResult.apiName} failed:`, error.message);
+        }
+    }
+
+    if (!buffer) throw new Error('All API sources returned unusable audio');
+
+    const { title, thumbnail, quality, duration } = parsedAudio;
+    const audioData = {
+        buffer,
+        title: String(title).replace(/\s+/g, ' ').trim(),
+        thumbnail: thumbnail || 'https://i.imgur.com/4XfCwQ0.png',
+        quality,
+        duration,
+        source: selectedResult.apiName,
+        videoUrl: ytUrl,
+        videoId,
+        fileSize: buffer.length,
+        fileSizeMB: (buffer.length / 1024 / 1024).toFixed(2)
+    };
+
+    audioCache.set(videoId, { data: audioData, timestamp: Date.now() });
+    return audioData;
+}
+
+// ═══════════════════════════════════════════════════════════
+// UPLOAD & ENCRYPT (from podcast.js)
+// ═══════════════════════════════════════════════════════════
 async function uploadAndEncrypt(sock, buffer, mediaType, mimetype) {
     const keyInfo = mediaType === 'audio'
         ? 'WhatsApp Audio Keys'
         : mediaType === 'image'
         ? 'WhatsApp Image Keys'
-        : mediaType === 'video'
-        ? 'WhatsApp Video Keys'
         : 'WhatsApp Document Keys';
 
     const mediaKey = crypto.randomBytes(32);
@@ -44,7 +256,7 @@ async function uploadAndEncrypt(sock, buffer, mediaType, mimetype) {
     const fileEncSha256 = crypto.createHash('sha256').update(encrypted).digest();
     const fileSha256 = crypto.createHash('sha256').update(buffer).digest();
 
-    const tmpPath = path.join(require('os').tmpdir(), `podcast-${mediaType}-${crypto.randomBytes(6).toString('hex')}.enc`);
+    const tmpPath = path.join(os.tmpdir(), `podcast-${mediaType}-${crypto.randomBytes(6).toString('hex')}.enc`);
     await fs.promises.writeFile(tmpPath, encrypted);
 
     try {
@@ -67,13 +279,11 @@ async function uploadAndEncrypt(sock, buffer, mediaType, mimetype) {
     }
 }
 
-// ────────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════
 // BUILD JARVIS ENVELOPE
-// ────────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════
 function buildJarvisEnvelope(mediaItems, displayText) {
     const file_metadata = {};
-    const urls = {};
-
     for (const item of mediaItems) {
         const key = item.sandboxUrl;
         file_metadata[key] = {
@@ -95,8 +305,7 @@ function buildJarvisEnvelope(mediaItems, displayText) {
             url: `jarvis-media://${crypto.createHash('sha256').update(key).digest('hex')}`
         };
     }
-
-    const envelope = {
+    return JSON.stringify({
         envelope_version: 1,
         file_metadata,
         stream_event_row: {
@@ -117,27 +326,17 @@ function buildJarvisEnvelope(mediaItems, displayText) {
             transcript_surface: 'main_chat',
             visibility: 'public'
         }
-    };
-
-    return JSON.stringify(envelope);
+    });
 }
 
-// ────────────────────────────────────────────────
-// BUILD UNIFIED RESPONSE DATA
-// ────────────────────────────────────────────────
 function buildUnifiedResponse(mediaItems, sectionsText, displayText) {
     const sections = sectionsText.map(text => ({
         view_model: {
             __typename: 'GenAISingleLayoutViewModel',
-            primitive: {
-                __typename: 'GenAIMarkdownTextUXPrimitive',
-                text
-            }
+            primitive: { __typename: 'GenAIMarkdownTextUXPrimitive', text }
         }
     }));
-
     const jarvisEnvelope = buildJarvisEnvelope(mediaItems, displayText);
-
     return {
         response_id: crypto.randomBytes(9).toString('base64').replace(/[+/=]/g, '').slice(0, 16),
         sections,
@@ -149,79 +348,55 @@ function buildUnifiedResponse(mediaItems, sectionsText, displayText) {
     };
 }
 
-// ────────────────────────────────────────────────
-// MAIN: SEND PODCAST + AUDIO RICH CARD
-// ────────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════
+// MAIN: SEND RICH PODCAST CARD
+// ═══════════════════════════════════════════════════════════
 async function sendPodcastRich(sock, chatId, options) {
-    const {
-        audios = [],       // [{ buffer, filename, mimetype }]
-        images = [],       // [{ buffer, filename, mimetype }]
-        title = 'Podcast',
-        subtitle = 'Podcast pilihan',
-        imageCaption = 'Cover',
-        imageCaption2 = 'Custom Image'
-    } = options;
+    const { audios = [], images = [], subtitle = 'Podcast pilihan' } = options;
+    if (!audios.length && !images.length) throw new Error('No media');
 
-    if (!audios.length && !images.length) {
-        throw new Error('At least one audio or image is required');
-    }
-
-    // 1. Upload all media in parallel
-    const uploadJobs = [];
     const mediaItems = [];
+    const uploadJobs = [];
 
+    // Audio uploads
     for (let i = 0; i < audios.length; i++) {
         const a = audios[i];
         const sandboxUrl = `sandbox://workspace/your_files/jarvis/${a.filename}`;
         uploadJobs.push(
             uploadAndEncrypt(sock, a.buffer, 'audio', a.mimetype || 'audio/mpeg').then(up => {
-                mediaItems.push({
-                    sandboxUrl,
-                    filename: a.filename,
-                    mediaType: 'audio',
-                    uploaded: up
-                });
+                mediaItems.push({ sandboxUrl, filename: a.filename, mediaType: 'audio', uploaded: up, title: a.title });
             })
         );
     }
 
+    // Image uploads
     for (let i = 0; i < images.length; i++) {
         const im = images[i];
         const sandboxUrl = `sandbox://workspace/podcasts/podcast-track-${Date.now()}/cover/${im.filename}`;
         uploadJobs.push(
             uploadAndEncrypt(sock, im.buffer, 'image', im.mimetype || 'image/jpeg').then(up => {
-                mediaItems.push({
-                    sandboxUrl,
-                    filename: im.filename,
-                    mediaType: 'image',
-                    uploaded: up
-                });
+                mediaItems.push({ sandboxUrl, filename: im.filename, mediaType: 'image', uploaded: up, title: im.title });
             })
         );
     }
 
     await Promise.all(uploadJobs);
 
-    // 2. Build display text (markdown with sandbox URLs)
+    // Display text
     const audioLines = audios.map(a => `![${a.title || a.filename}](sandbox://workspace/your_files/jarvis/${a.filename})`).join('\n\n');
     const imageLines = images.map(im => `![${im.title || im.filename}](sandbox://workspace/podcasts/podcast-track-${Date.now()}/cover/${im.filename})`).join('\n\n');
     const displayText = `${subtitle}\n\n${audioLines}${imageLines ? '\n\n' + imageLines : ''}`;
 
-    // 3. Build sections text
+    // Sections
     const sectionsText = [];
-    for (const a of audios) {
-        sectionsText.push(`Audio: ${a.title || a.filename}`);
-    }
+    for (const a of audios) sectionsText.push(`Audio: ${a.title || a.filename}`);
     sectionsText.push(subtitle);
-    for (const im of images) {
-        sectionsText.push(`Photo: ${im.title || im.filename}`);
-    }
+    for (const im of images) sectionsText.push(`Photo: ${im.title || im.filename}`);
     sectionsText.push('Media in this message can be viewed in WhatsApp on a device that supports it.');
 
-    // 4. Build unified response
     const unifiedResponseData = buildUnifiedResponse(mediaItems, sectionsText, displayText);
 
-    // 5. Build mediaDetailsMetadataList for contextInfo
+    // Media details
     const mediaDetailsMetadataList = mediaItems.map(item => ({
         id: crypto.createHash('sha256').update(item.sandboxUrl).digest('hex'),
         highResMedia: {
@@ -242,15 +417,13 @@ async function sendPodcastRich(sock, chatId, options) {
         }
     }));
 
-    // 6. Relay message
+    // Message payload
     const messagePayload = {
         messageContextInfo: {
             messageSecret: crypto.randomBytes(32).toString('base64'),
             botMetadata: {
                 verificationMetadata: BOT_VERIFICATION_METADATA.verificationMetadata,
-                unifiedResponseMutation: {
-                    mediaDetailsMetadataList
-                }
+                unifiedResponseMutation: { mediaDetailsMetadataList }
             },
             limitSharingV2: {
                 sharingLimited: false,
@@ -269,13 +442,9 @@ async function sendPodcastRich(sock, chatId, options) {
                     contextInfo: {
                         forwardingScore: 2,
                         isForwarded: true,
-                        forwardedAiBotMessageInfo: {
-                            botJid: '1807055946647697@bot'
-                        },
+                        forwardedAiBotMessageInfo: { botJid: '1807055946647697@bot' },
                         forwardOrigin: 5,
-                        botMessageSharingInfo: {
-                            forwardScore: 2
-                        }
+                        botMessageSharingInfo: { forwardScore: 2 }
                     }
                 }
             }
@@ -285,96 +454,163 @@ async function sendPodcastRich(sock, chatId, options) {
     return sock.relayMessage(chatId, messagePayload, {});
 }
 
-// ────────────────────────────────────────────────
-// COMMAND: .podcast
-// ────────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════
+// 🔥 MAIN COMMAND: .podcast <song name>
+// ═══════════════════════════════════════════════════════════
 async function podcastCommand(sock, chatId, message, args) {
+    const startTime = Date.now();
     try {
-        // Parse args: .podcast <audio1_url> [audio2_url] ...
-        const urls = String(args || '').trim().split(/\s+/).filter(Boolean);
+        const query = String(args || '').trim();
 
-        if (urls.length === 0) {
+        // No query → show help
+        if (!query) {
             return sock.sendMessage(chatId, {
                 text: `🎧 *PODCAST / AUDIO RICH CARD*\n\n` +
                       `Tumia:\n` +
-                      `• *.podcast <url1> [url2] ...*\n` +
-                      `• Reply to audio na *.podcast* (bila url)\n\n` +
-                      `Mfano:\n` +
-                      `.podcast https://example.com/song.mp3\n\n` +
+                      `• *.podcast <jina la wimbo>*\n` +
+                      `• *.podcast <youtube_url>*\n\n` +
+                      `Mifano:\n` +
+                      `• .podcast Marioo Mvua\n` +
+                      `• .podcast Jay Melody Upweke\n` +
+                      `• .podcast https://youtu.be/xxx\n\n` +
                       `_Itatuma kadi ya podcast yenye audio player_`
             }, { quoted: message });
         }
 
-        await sock.sendMessage(chatId, { text: '⏳ Inapakia audio...' }, { quoted: message });
+        // React: searching
+        await sock.sendMessage(chatId, { react: { text: '🔍', key: message.key } });
 
-        // Download audios
-        const audios = [];
-        for (let i = 0; i < urls.length; i++) {
-            const url = urls[i];
-            try {
-                const res = await fetch(url);
-                if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                const buffer = Buffer.from(await res.arrayBuffer());
-                const ext = (url.split('.').pop() || 'mp3').split('?')[0];
-                const filename = `audio-${i + 1}.${ext}`;
-                audios.push({
-                    buffer,
-                    filename,
-                    title: filename,
-                    mimetype: ext === 'ogg' ? 'audio/ogg' : 'audio/mpeg'
-                });
-            } catch (e) {
-                console.error(`[podcast] Failed to fetch ${url}:`, e.message);
-            }
+        // ────────────────────────────────────────
+        // STEP 1: Search YouTube (kama sio URL)
+        // ────────────────────────────────────────
+        let selectedUrl = query;
+        let songMeta = null;
+
+        if (!isYouTubeUrl(query)) {
+            songMeta = await searchYoutubeSong(query);
+            selectedUrl = songMeta.url;
+        } else {
+            // Extract meta from URL
+            const videoId = extractYoutubeVideoId(query);
+            songMeta = {
+                url: query,
+                title: query,
+                thumbnail: `https://img.youtube.com/vi/${videoId}/maxresdefault.jpg`,
+                author: 'YouTube',
+                duration: 'Audio'
+            };
         }
 
-        if (audios.length === 0) {
-            return sock.sendMessage(chatId, {
-                text: '❌ Hakuna audio iliyofanikiwa kupakuliwa.'
-            }, { quoted: message });
-        }
+        const title = String(songMeta?.title || query).replace(/\s+/g, ' ').trim();
+        const safeTitle = title.length > 60 ? `${title.slice(0, 57)}...` : title;
 
-        // Optional: cover image from bot settings
+        // React: downloading
+        await sock.sendMessage(chatId, { react: { text: '⬇️', key: message.key } });
+
+        // ────────────────────────────────────────
+        // STEP 2: Download audio
+        // ────────────────────────────────────────
+        const audioData = await getYoutubeAudio(selectedUrl);
+        const finalTitle = String(audioData.title || title).replace(/\s+/g, ' ').trim();
+
+        console.log(`[podcast] ✅ Audio downloaded: ${audioData.fileSizeMB} MB from ${audioData.source}`);
+
+        // React: uploading
+        await sock.sendMessage(chatId, { react: { text: '📤', key: message.key } });
+
+        // ────────────────────────────────────────
+        // STEP 3: Download thumbnail kwa cover
+        // ────────────────────────────────────────
         const images = [];
-        const coverPath = path.join(process.cwd(), 'media', 'menu.jpg');
-        if (fs.existsSync(coverPath)) {
-            images.push({
-                buffer: fs.readFileSync(coverPath),
-                filename: 'menu.jpg',
-                title: 'Custom Cover',
-                mimetype: 'image/jpeg'
-            });
+        try {
+            const thumbUrl = audioData.thumbnail || songMeta?.thumbnail;
+            if (thumbUrl) {
+                const thumbRes = await axios.get(thumbUrl, {
+                    responseType: 'arraybuffer',
+                    timeout: 15000,
+                    headers: { 'User-Agent': 'Mozilla/5.0' }
+                });
+                images.push({
+                    buffer: Buffer.from(thumbRes.data),
+                    filename: `cover-${audioData.videoId}.jpg`,
+                    title: 'Custom Cover',
+                    mimetype: 'image/jpeg'
+                });
+            }
+        } catch (e) {
+            console.warn('[podcast] Thumbnail failed:', e.message);
         }
+
+        // ────────────────────────────────────────
+        // STEP 4: Send rich podcast card
+        // ────────────────────────────────────────
+        const audios = [{
+            buffer: audioData.buffer,
+            filename: `${finalTitle.replace(/[^\w\s-]/g, '').replace(/\s+/g, '-')}.mp3`,
+            title: finalTitle,
+            mimetype: 'audio/mpeg'
+        }];
 
         await sendPodcastRich(sock, chatId, {
             audios,
             images,
-            title: 'Podcast',
-            subtitle: 'Podcast pilihan kutoka bot',
-            imageCaption: 'Custom Cover',
-            imageCaption2: 'Custom Image'
+            subtitle: `${finalTitle}\n\n👤 ${songMeta?.author || 'YouTube'}\n⏱️ ${audioData.duration || songMeta?.duration || 'Audio'}\n🎧 ${audioData.quality || 'MP3'}`
         });
 
-        return sock.sendMessage(chatId, {
-            text: `✅ Podcast imetumwa! (${audios.length} audio${images.length ? ' + cover' : ''})`
+        // React: success
+        await sock.sendMessage(chatId, { react: { text: '✅', key: message.key } });
+
+        const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+        console.log(`[podcast] ✅ Sent in ${elapsed}s`);
+
+        // Optional: text confirmation
+        await sock.sendMessage(chatId, {
+            text: `✅ *${finalTitle}*\n\n📦 ${audioData.fileSizeMB} MB\n🎧 ${audioData.quality}\n⏱️ ${audioData.duration}\n🌐 ${audioData.source}`
         }, { quoted: message });
 
     } catch (err) {
         console.error('[podcast] Error:', err);
-        return sock.sendMessage(chatId, {
-            text: `❌ Hitilafu: ${err.message}`
-        }, { quoted: message });
+        await sock.sendMessage(chatId, { react: { text: '❌', key: message.key } });
+
+        let errorMsg = '❌ Imefeli kupata wimbo.\n\n';
+        if (err.message.includes('All API sources failed')) {
+            errorMsg += 'Vyanzo vyote vya download vimefeli. Jaribu tena baada ya dakika kadhaa.';
+        } else if (err.message.includes('No YouTube result')) {
+            errorMsg += 'Hakuna matokeo ya YouTube kwa jina hilo. Jaribu jina lingine.';
+        } else if (err.message.includes('Invalid YouTube URL')) {
+            errorMsg += 'YouTube URL si sahihi.';
+        } else if (err.message.includes('waUploadToServer')) {
+            errorMsg += 'Baileys build haina support ya upload. Tumia baileys toleo la kisasa.';
+        } else {
+            errorMsg += `Hitilafu: ${err.message?.substring(0, 100)}`;
+        }
+
+        await sock.sendMessage(chatId, { text: errorMsg }, { quoted: message });
     }
 }
 
-// ────────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════
+// CACHE CLEANUP
+// ═══════════════════════════════════════════════════════════
+setInterval(() => {
+    const now = Date.now();
+    for (const [key, value] of audioCache.entries()) {
+        if (now - value.timestamp > CACHE_DURATION) {
+            audioCache.delete(key);
+        }
+    }
+}, 60000);
+
+// ═══════════════════════════════════════════════════════════
 // EXPORTS
-// ────────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════
 module.exports = podcastCommand;
 module.exports.name = 'podcast';
 module.exports.aliases = ['pod', 'audiocard'];
 module.exports.category = 'media';
-module.exports.desc = 'Send podcast/audio rich card with player';
+module.exports.desc = 'Search & send podcast audio card (YouTube)';
 module.exports.description = module.exports.desc;
 module.exports.execute = podcastCommand;
 module.exports.sendPodcastRich = sendPodcastRich;
+module.exports.getYoutubeAudio = getYoutubeAudio;
+module.exports.searchYoutubeSong = searchYoutubeSong;
