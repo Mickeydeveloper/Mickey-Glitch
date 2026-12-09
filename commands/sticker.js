@@ -6,32 +6,17 @@ const os = require('os');
 const settings = require('../settings');
 const webp = require('node-webpmux');
 const crypto = require('crypto');
-const ffmpegStatic = require('ffmpeg-static');
-
-const ffmpegExecutable = ffmpegStatic || 'ffmpeg';
-const ffmpegShell = `"${ffmpegExecutable.replace(/"/g, '\\"')}"`;
-
-const CONFIG = {
-    MAX_VIDEO_DURATION: 6.5,
-    MAX_STICKER_SIZE: 1000 * 1024,
-    MAX_OUTPUT_BUFFER: 32 * 1024 * 1024,
-    FFMPEG_TIMEOUT: 60000,
-    VIDEO_FPS: 15,
-    AUDIO_BITRATE: '64k',
-    AUDIO_SAMPLE_RATE: 48000
-};
-
-// ═══════════════════════════════════════════════════════════
-// GLOBAL ENCODE PATCH LOCK (kuzuia race conditions)
-// ═══════════════════════════════════════════════════════════
-let encodePatchActive = false;
 
 // ─────────────────────────────────────────────────────────────
-// PREMIUM STICKER FUNCTIONS
+// PREMIUM STICKER FUNCTIONS (EXIF/Metadata Injection)
 // ─────────────────────────────────────────────────────────────
 
+/**
+ * Build EXIF data for sticker metadata
+ */
 function buildStickerExif(metadata) {
     const json = Buffer.from(JSON.stringify(metadata), 'utf-8');
+    
     const exif = Buffer.concat([
         Buffer.from([
             0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x41, 0x57,
@@ -41,48 +26,80 @@ function buildStickerExif(metadata) {
         Buffer.from([0x16, 0x00, 0x00, 0x00]),
         json
     ]);
+    
     exif.writeUInt32LE(json.length, 14);
     return exif;
 }
 
+/**
+ * Create WebP chunk with proper formatting
+ */
 function makeChunk(type, data) {
     const typeBuffer = Buffer.from(type);
     const sizeBuffer = Buffer.alloc(4);
     sizeBuffer.writeUInt32LE(data.length, 0);
+    
     const padding = data.length % 2 === 1 ? Buffer.from([0x00]) : Buffer.alloc(0);
+    
     return Buffer.concat([typeBuffer, sizeBuffer, data, padding]);
 }
 
+/**
+ * Inject EXIF metadata into WebP sticker
+ */
 function setWebpExif(webpBuffer, metadata) {
+    // Validate WebP header
     if (webpBuffer.slice(0, 4).toString() !== 'RIFF' || webpBuffer.slice(8, 12).toString() !== 'WEBP') {
         throw new Error('Invalid WEBP file.');
     }
+    
     const chunks = [];
     let offset = 12;
+    
+    // Parse existing chunks
     while (offset + 8 <= webpBuffer.length) {
         const type = webpBuffer.slice(offset, offset + 4).toString();
         const size = webpBuffer.readUInt32LE(offset + 4);
         const chunkStart = offset;
         const chunkEnd = offset + 8 + size + (size % 2);
+        
         if (chunkEnd > webpBuffer.length) break;
-        if (type !== 'EXIF') chunks.push(webpBuffer.slice(chunkStart, chunkEnd));
+        
+        // Skip existing EXIF chunk
+        if (type !== 'EXIF') {
+            chunks.push(webpBuffer.slice(chunkStart, chunkEnd));
+        }
+        
         offset = chunkEnd;
     }
+    
+    // Add new EXIF chunk
     const exifPayload = buildStickerExif(metadata);
     const exifChunk = makeChunk('EXIF', exifPayload);
+    
     const body = Buffer.concat([...chunks, exifChunk]);
+    
+    // Build new RIFF header
     const header = Buffer.alloc(12);
     header.write('RIFF', 0);
     header.writeUInt32LE(body.length + 4, 4);
     header.write('WEBP', 8);
+    
     return Buffer.concat([header, body]);
 }
 
+/**
+ * Download sticker buffer from message
+ */
 async function downloadStickerBuffer(stickerMessage) {
     try {
         const stream = await downloadContentFromMessage(stickerMessage, 'sticker');
+        
         const chunks = [];
-        for await (const chunk of stream) chunks.push(chunk);
+        for await (const chunk of stream) {
+            chunks.push(chunk);
+        }
+        
         return Buffer.concat(chunks);
     } catch (error) {
         console.error('[downloadStickerBuffer]', error?.message || error);
@@ -90,23 +107,37 @@ async function downloadStickerBuffer(stickerMessage) {
     }
 }
 
+// ─────────────────────────────────────────────────────────────
+// PREMIUM STICKER COMMAND (Inject EXIF/Metadata)
+// ─────────────────────────────────────────────────────────────
+
 async function stickerPremiumCommand(sock, chatId, message) {
     try {
+        const senderId = message?.key?.participant || message?.key?.remoteJid || '';
+        
+        // Get the quoted message
         const contextInfo = message.message?.extendedTextMessage?.contextInfo || message.quoted?.contextInfo || {};
         const quotedMessage = contextInfo.quotedMessage || message.quoted?.message || message.quoted;
         const stickerMessage = quotedMessage?.stickerMessage || quotedMessage?.message?.stickerMessage;
-
+        
         if (!stickerMessage) {
-            await sock.sendMessage(chatId, { text: '✋ Reply to a regular WEBP sticker first.' }, { quoted: message });
+            await sock.sendMessage(chatId, { 
+                text: '✋ Reply to a regular WEBP sticker first.'
+            }, { quoted: message });
             return;
         }
+        
         if (stickerMessage.mimetype !== 'image/webp') {
             await sock.sendMessage(chatId, {
                 text: '❌ Not a regular WEBP sticker. Animated/Lottie stickers need different handling.'
             }, { quoted: message });
             return;
         }
+        
+        // Download sticker buffer
         const stickerBuffer = await downloadStickerBuffer(stickerMessage);
+        
+        // Define premium metadata
         const metadata = {
             'sticker-pack-id': crypto.randomUUID(),
             'sticker-pack-name': settings.packname || '⚡ Mickey Glitch',
@@ -130,35 +161,56 @@ async function stickerPremiumCommand(sock, chatId, message) {
             'is-text-sticker': 1,
             'premium': 1
         };
+        
+        // Inject EXIF metadata
         const finalStickerBuffer = setWebpExif(stickerBuffer, metadata);
-        const media = await prepareWAMessageMedia({ sticker: finalStickerBuffer }, { upload: sock.waUploadToServer });
+        
+        // Prepare media for upload
+        const media = await prepareWAMessageMedia(
+            { sticker: finalStickerBuffer },
+            { upload: sock.waUploadToServer }
+        );
+        
+        // Build message content
         const msgContent = {
             messageContextInfo: {
                 limitSharingV2: {
-                    sharingLimited: true, trigger: 'CHAT_SETTING',
-                    limitSharingSettingTimestamp: Date.now().toString(), initiatedByMe: true
+                    sharingLimited: true,
+                    trigger: 'CHAT_SETTING',
+                    limitSharingSettingTimestamp: Date.now().toString(),
+                    initiatedByMe: true
                 }
             },
             stickerMessage: {
                 ...media.stickerMessage,
                 isAnimated: stickerMessage.isAnimated || false,
-                isAvatar: true, isAiSticker: true, isLottie: false
+                isAvatar: true,
+                isAiSticker: true,
+                isLottie: false
             }
         };
-        const msg = await generateWAMessageFromContent(chatId, msgContent, { quoted: message, userJid: sock.user.id });
-        await sock.relayMessage(chatId, msg.message, { messageId: msg.key.id });
+        
+        // Generate and relay message
+        const msg = await generateWAMessageFromContent(chatId, msgContent, {
+            quoted: message,
+            userJid: sock.user.id
+        });
+        
+        await sock.relayMessage(chatId, msg.message, {
+            messageId: msg.key.id
+        });
+        
         console.log('[sticker-premium] ✅ Sticker metadata injected and sent');
         return true;
+        
     } catch (error) {
         console.error('[sticker-premium]', error?.message || error);
-        await sock.sendMessage(chatId, { text: '❌ Failed to inject sticker metadata. Check console.' }, { quoted: message }).catch(() => {});
+        await sock.sendMessage(chatId, {
+            text: '❌ Failed to inject sticker metadata. Check console.'
+        }, { quoted: message }).catch(() => {});
         return false;
     }
 }
-
-// ─────────────────────────────────────────────────────────────
-// AUDIO STICKER HELPERS (iEnz-compatible)
-// ─────────────────────────────────────────────────────────────
 
 const audioStickerVarint = (value) => {
     const bytes = [];
@@ -182,6 +234,7 @@ function parseAudioStickerWebp(buffer) {
         buffer.toString('ascii', 0, 4) !== 'RIFF' ||
         buffer.toString('ascii', 8, 12) !== 'WEBP'
     ) throw new Error('Audio sticker image is not a valid WebP');
+
     const chunk = buffer.toString('ascii', 12, 16);
     if (chunk === 'VP8 ') {
         return {
@@ -209,20 +262,16 @@ function parseAudioStickerWebp(buffer) {
 
 function runFFmpegBuffer(args, input) {
     return new Promise((resolve, reject) => {
-        const process = spawn(ffmpegExecutable, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+        const process = spawn('ffmpeg', args, { stdio: ['pipe', 'pipe', 'pipe'] });
         const output = [];
         let outputSize = 0;
         let errorOutput = '';
-        const timeoutId = setTimeout(() => {
-            process.kill('SIGKILL');
-            reject(new Error(`FFmpeg timeout`));
-        }, CONFIG.FFMPEG_TIMEOUT);
+
         process.stdout.on('data', (chunk) => {
             outputSize += chunk.length;
-            if (outputSize > CONFIG.MAX_OUTPUT_BUFFER) {
-                clearTimeout(timeoutId);
+            if (outputSize > 32 * 1024 * 1024) {
                 process.kill('SIGKILL');
-                reject(new Error('FFmpeg output exceeded max buffer'));
+                reject(new Error('FFmpeg output exceeded 32 MB'));
                 return;
             }
             output.push(chunk);
@@ -230,32 +279,13 @@ function runFFmpegBuffer(args, input) {
         process.stderr.on('data', (chunk) => {
             errorOutput = `${errorOutput}${chunk.toString()}`.slice(-4000);
         });
-        process.once('error', (err) => { clearTimeout(timeoutId); reject(err); });
+        process.once('error', reject);
         process.once('close', (code) => {
-            clearTimeout(timeoutId);
             if (code !== 0) return reject(new Error(errorOutput.slice(-1000) || `FFmpeg exited with code ${code}`));
             resolve(Buffer.concat(output));
         });
         process.stdin.on('error', () => {});
         process.stdin.end(input);
-    });
-}
-
-function runFFmpegFile(args) {
-    return new Promise((resolve, reject) => {
-        const process = spawn(ffmpegExecutable, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-        let stderr = '';
-        const timeoutId = setTimeout(() => {
-            process.kill('SIGKILL');
-            reject(new Error(`FFmpeg timeout`));
-        }, CONFIG.FFMPEG_TIMEOUT);
-        process.stderr.on('data', (chunk) => { stderr = (stderr + chunk.toString()).slice(-4000); });
-        process.once('error', (err) => { clearTimeout(timeoutId); reject(err); });
-        process.once('close', (code) => {
-            clearTimeout(timeoutId);
-            if (code !== 0) return reject(new Error(stderr.slice(-1000) || `FFmpeg exited with code ${code}`));
-            resolve();
-        });
     });
 }
 
@@ -266,7 +296,7 @@ async function createAudioStickerImage(audioBuffer) {
         imageBuffer = await fs.promises.readFile(configuredImage);
     } else {
         imageBuffer = await runFFmpegBuffer([
-            '-v', 'error', '-threads', '0',
+            '-v', 'error',
             '-i', 'pipe:0',
             '-filter_complex', 'showwavespic=s=512x512:colors=0x40d6b0:scale=sqrt',
             '-frames:v', '1',
@@ -275,42 +305,32 @@ async function createAudioStickerImage(audioBuffer) {
             'pipe:1',
         ], audioBuffer);
     }
+
     return runFFmpegBuffer([
-        '-v', 'error', '-threads', '0',
+        '-v', 'error',
         '-i', 'pipe:0',
         '-frames:v', '1',
         '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#101820',
         '-c:v', 'libwebp',
-        '-preset', 'picture',
         '-quality', '82',
         '-f', 'webp',
         'pipe:1',
     ], imageBuffer);
 }
 
-/**
- * ✅ FIX: Toa frame moja tu (static) kutoka video kwa ajili ya audio sticker
- * Hii inahakikisha `isAnimated` ni `false` (audio sticker haihitaji animation)
- */
-async function createStaticWebpFrame(videoBuffer) {
+async function createAudioStickerVideoFrame(videoBuffer) {
     return runFFmpegBuffer([
-        '-v', 'error', '-threads', '0',
+        '-v', 'error',
         '-i', 'pipe:0',
-        '-ss', '0.5',
         '-frames:v', '1',
-        '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#101820',
+        '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2',
         '-an',
         '-c:v', 'libwebp',
-        '-preset', 'picture',
         '-quality', '82',
         '-f', 'webp',
         'pipe:1',
     ], videoBuffer);
 }
-
-// ─────────────────────────────────────────────────────────────
-// UPLOAD (iEnz-compatible)
-// ─────────────────────────────────────────────────────────────
 
 async function uploadAudioStickerMedia(sock, plain, kind) {
     const keyInfo = {
@@ -325,7 +345,10 @@ async function uploadAudioStickerMedia(sock, plain, kind) {
     const cipher = crypto.createCipheriv('aes-256-cbc', derivedKey.subarray(16, 48), iv);
     const encrypted = Buffer.concat([cipher.update(plain), cipher.final()]);
     const mac = crypto.createHmac('sha256', derivedKey.subarray(48, 80))
-        .update(iv).update(encrypted).digest().subarray(0, 10);
+        .update(iv)
+        .update(encrypted)
+        .digest()
+        .subarray(0, 10);
     const encryptedFile = Buffer.concat([encrypted, mac]);
     const fileEncSha256 = crypto.createHash('sha256').update(encryptedFile).digest();
     const tempPath = path.join(os.tmpdir(), `audio-sticker-${kind}-${crypto.randomBytes(8).toString('hex')}.enc`);
@@ -355,174 +378,93 @@ async function uploadAudioStickerMedia(sock, plain, kind) {
     }
 }
 
-// ═══════════════════════════════════════════════════════════
-// 🔥 CORE: SEND AUDIO STICKER (iEnz-compatible, fixed)
-// ═══════════════════════════════════════════════════════════
-
 async function sendAudioSticker(sock, chatId, stickerBuffer, audioBuffer) {
     if (!proto?.Message?.encode || !proto?.Message?.AudioMessage || !proto?.Message?.StickerMessage) {
         throw new Error('The installed Baileys build does not expose the required message protobuf types');
     }
 
-    // ⚠️ Zuia patches nyingine wakati tunafanya hii
-    if (encodePatchActive) {
-        // Subiri patch iliyopo ikamilike
-        await new Promise(r => setTimeout(r, 100));
-    }
-    encodePatchActive = true;
+    const webp = parseAudioStickerWebp(stickerBuffer);
+    const [audioUpload, stickerUpload] = await Promise.all([
+        uploadAudioStickerMedia(sock, audioBuffer, 'audio'),
+        uploadAudioStickerMedia(sock, stickerBuffer, 'sticker'),
+    ]);
+    const mediaDomainInfo = (mediaKey) => audioStickerLengthDelimited(74, Buffer.concat([
+        Buffer.from([0x08, 0x01]),
+        audioStickerLengthDelimited(2, mediaKey),
+    ]));
+
+    const audioMessage = Buffer.concat([
+        Buffer.from(proto.Message.AudioMessage.encode(proto.Message.AudioMessage.create({
+            url: audioUpload.url,
+            mimetype: 'audio/ogg; codecs=opus',
+            fileSha256: audioUpload.fileSha256,
+            fileEncSha256: audioUpload.fileEncSha256,
+            fileLength: audioUpload.fileLength,
+            mediaKey: audioUpload.mediaKey,
+            directPath: audioUpload.directPath,
+            mediaKeyTimestamp: audioUpload.mediaKeyTimestamp,
+        })).finish()),
+        audioStickerLengthDelimited(17, mediaDomainInfo(audioUpload.mediaKey)),
+    ]);
+    const stickerMessage = Buffer.concat([
+        Buffer.from(proto.Message.StickerMessage.encode(proto.Message.StickerMessage.create({
+            url: stickerUpload.url,
+            fileSha256: stickerUpload.fileSha256,
+            fileEncSha256: stickerUpload.fileEncSha256,
+            mediaKey: stickerUpload.mediaKey,
+            mimetype: 'image/webp',
+            height: webp.height,
+            width: webp.width,
+            directPath: stickerUpload.directPath,
+            fileLength: stickerUpload.fileLength,
+            mediaKeyTimestamp: stickerUpload.mediaKeyTimestamp,
+            isAnimated: webp.isAnimated,
+            stickerSentTs: Date.now(),
+        })).finish()),
+        audioStickerLengthDelimited(17, Buffer.concat([
+            mediaDomainInfo(stickerUpload.mediaKey),
+            audioStickerLengthDelimited(82, audioStickerVarint(13001)),
+        ])),
+    ]);
+    const rawFieldBody = audioStickerLengthDelimited(1, audioStickerLengthDelimited(26, Buffer.concat([
+        stickerMessage,
+        audioStickerLengthDelimited(26, audioMessage),
+    ])));
+    const rawFields = Symbol('audioStickerRawFields');
+    const payload = proto.Message.create({
+        messageContextInfo: { messageSecret: crypto.randomBytes(32) },
+    });
+    payload[rawFields] = [[134, rawFieldBody]];
+
+    const originalEncode = proto.Message.encode;
+    proto.Message.encode = function encodeWithAudioStickerFields(message, writer) {
+        const encoded = originalEncode.call(this, message, writer);
+        if (message?.[rawFields]) {
+            for (const [field, body] of message[rawFields]) {
+                encoded.uint32(field * 8 + 2).bytes(body);
+            }
+        }
+        return encoded;
+    };
 
     try {
-        const webpInfo = parseAudioStickerWebp(stickerBuffer);
-        console.log(`[audio-sticker] WebP: ${webpInfo.width}x${webpInfo.height}, animated=${webpInfo.isAnimated}`);
-        console.log(`[audio-sticker] Audio: ${(audioBuffer.length / 1024).toFixed(1)} KB`);
-
-        const [audioUpload, stickerUpload] = await Promise.all([
-            uploadAudioStickerMedia(sock, audioBuffer, 'audio'),
-            uploadAudioStickerMedia(sock, stickerBuffer, 'sticker'),
-        ]);
-
-        console.log(`[audio-sticker] Uploaded: audio=${audioUpload.directPath?.slice(0, 40)}..., sticker=${stickerUpload.directPath?.slice(0, 40)}...`);
-
-        const mediaDomainInfo = (mediaKey) => audioStickerLengthDelimited(74, Buffer.concat([
-            Buffer.from([0x08, 0x01]),
-            audioStickerLengthDelimited(2, mediaKey),
-        ]));
-
-        // ── Audio message (iEnz exact) ──
-        const audioMessage = Buffer.concat([
-            Buffer.from(proto.Message.AudioMessage.encode(proto.Message.AudioMessage.create({
-                url: audioUpload.url,
-                mimetype: 'audio/ogg; codecs=opus',
-                fileSha256: audioUpload.fileSha256,
-                fileEncSha256: audioUpload.fileEncSha256,
-                fileLength: audioUpload.fileLength,
-                mediaKey: audioUpload.mediaKey,
-                directPath: audioUpload.directPath,
-                mediaKeyTimestamp: audioUpload.mediaKeyTimestamp,
-            })).finish()),
-            audioStickerLengthDelimited(17, mediaDomainInfo(audioUpload.mediaKey)),
-        ]);
-
-        // ── Sticker message (iEnz exact) ──
-        const stickerMessage = Buffer.concat([
-            Buffer.from(proto.Message.StickerMessage.encode(proto.Message.StickerMessage.create({
-                url: stickerUpload.url,
-                fileSha256: stickerUpload.fileSha256,
-                fileEncSha256: stickerUpload.fileEncSha256,
-                mediaKey: stickerUpload.mediaKey,
-                mimetype: 'image/webp',
-                height: webpInfo.height,
-                width: webpInfo.width,
-                directPath: stickerUpload.directPath,
-                fileLength: stickerUpload.fileLength,
-                mediaKeyTimestamp: stickerUpload.mediaKeyTimestamp,
-                isAnimated: webpInfo.isAnimated,
-                stickerSentTs: Date.now(),  // iEnz pia anatumia Date.now()
-            })).finish()),
-            audioStickerLengthDelimited(17, Buffer.concat([
-                mediaDomainInfo(stickerUpload.mediaKey),
-                audioStickerLengthDelimited(82, audioStickerVarint(13001)),
-            ])),
-        ]);
-
-        // ── Future-proof body ──
-        const rawFieldBody = audioStickerLengthDelimited(1, audioStickerLengthDelimited(26, Buffer.concat([
-            stickerMessage,
-            audioStickerLengthDelimited(26, audioMessage),
-        ])));
-
-        const rawFields = Symbol('audioStickerRawFields');
-        const payload = proto.Message.create({
-            messageContextInfo: { messageSecret: crypto.randomBytes(32) },
-        });
-        payload[rawFields] = [[134, rawFieldBody]];
-
-        // ═══════════════════════════════════════════════════════
-        // 🔥 PATCH encode - exactly kama iEnz
-        // ═══════════════════════════════════════════════════════
-        const originalEncode = proto.Message.encode;
-        proto.Message.encode = function encodeWithAudioStickerFields(message, writer) {
-            const encoded = originalEncode.call(this, message, writer);
-            if (message?.[rawFields]) {
-                for (const [field, body] of message[rawFields]) {
-                    encoded.uint32(field * 8 + 2).bytes(body);
-                }
-            }
-            return encoded;
-        };
-
-        try {
-            const result = await sock.relayMessage(chatId, payload, {});
-            console.log(`[audio-sticker] ✅ Relay success:`, typeof result === 'string' ? result : result?.key?.id);
-            return result;
-        } finally {
-            proto.Message.encode = originalEncode;
-        }
+        return await sock.relayMessage(chatId, payload, {});
     } finally {
-        encodePatchActive = false;
+        proto.Message.encode = originalEncode;
     }
 }
 
-// ─────────────────────────────────────────────────────────────
-// VIDEO PROCESSING (parallel: animated + audio)
-// ─────────────────────────────────────────────────────────────
-
-async function buildAnimatedWebp(videoPath, outPath, opts = {}) {
-    const {
-        fps = CONFIG.VIDEO_FPS,
-        quality = 75,
-        maxDuration = CONFIG.MAX_VIDEO_DURATION,
-        maxWidth = 512,
-    } = opts;
-    const args = [
-        '-y', '-threads', '0',
-        '-i', videoPath,
-        '-t', String(maxDuration),
-        '-vf', `scale=${maxWidth}:${maxWidth}:force_original_aspect_ratio=decrease,fps=${fps},pad=${maxWidth}:${maxWidth}:(ow-iw)/2:(oh-ih)/2:color=#00000000`,
-        '-c:v', 'libwebp',
-        '-preset', 'default',
-        '-loop', '0',
-        '-vsync', '0',
-        '-pix_fmt', 'yuva420p',
-        '-quality', String(quality),
-        '-compression_level', '6',
-        '-an',
-        outPath,
-    ];
-    await runFFmpegFile(args);
-    return outPath;
-}
-
-async function extractVideoAudio(videoPath, outPath, opts = {}) {
-    const { maxDuration = CONFIG.MAX_VIDEO_DURATION } = opts;
-    const args = [
-        '-y', '-threads', '0',
-        '-i', videoPath,
-        '-t', String(maxDuration),
-        '-map', '0:a:0',
-        '-vn',
-        '-map_metadata', '-1',
-        '-c:a', 'libopus',
-        '-b:a', CONFIG.AUDIO_BITRATE,
-        '-ar', String(CONFIG.AUDIO_SAMPLE_RATE),
-        '-ac', '1',
-        '-f', 'ogg',
-        outPath,
-    ];
-    await runFFmpegFile(args);
-    return outPath;
-}
-
-// ─────────────────────────────────────────────────────────────
-// MAIN STICKER COMMAND
-// ─────────────────────────────────────────────────────────────
 
 async function stickerCommand(sock, chatId, message) {
+    // The message that will be quoted in the reply.
     const messageToQuote = message;
-    const startTime = Date.now();
-
+    
+    // The message object that contains the media to be downloaded.
     let targetMessage = message;
+
+    // If the message is a reply, the target media is in the quoted message.
     if (message.message?.extendedTextMessage?.contextInfo?.quotedMessage) {
+        // We need to build a new message object for downloadMediaMessage to work correctly.
         const quotedInfo = message.message.extendedTextMessage.contextInfo;
         targetMessage = {
             key: {
@@ -534,27 +476,21 @@ async function stickerCommand(sock, chatId, message) {
         };
     }
 
-    const mediaMessage = targetMessage.message?.imageMessage
-        || targetMessage.message?.videoMessage
-        || targetMessage.message?.documentMessage
-        || targetMessage.message?.audioMessage;
+    const mediaMessage = targetMessage.message?.imageMessage || targetMessage.message?.videoMessage || targetMessage.message?.documentMessage || targetMessage.message?.audioMessage;
     const isAudioInput = !!targetMessage.message?.audioMessage;
-    const isVideoInput = !!targetMessage.message?.videoMessage;
 
     if (!mediaMessage) {
         await sock.sendMessage(chatId, { 
-            text: '📌 Reply to an image/video/audio with .sticker\n\n' +
-                  '• Reply to audio → audio sticker\n' +
-                  '• Reply to image → regular sticker\n' +
-                  '• Reply to video → animated sticker + audio sticker'
+            text: 'Reply to an image/video with .sticker, or reply to audio to create an audio sticker.'
         },{ quoted: messageToQuote });
         return;
     }
 
-    let tempInput, tempOutput, tempAudioOutput, tempStaticFrame;
+    let tempInput;
+    let tempOutput;
+    let tempAudioOutput;
     let extractedAudio = null;
-    let staticStickerImage = null;
-    let videoDuration = null;
+    let audioStickerImage = null;
 
     try {
         const mediaBuffer = await downloadMediaMessage(targetMessage, 'buffer', {}, { 
@@ -563,208 +499,213 @@ async function stickerCommand(sock, chatId, message) {
         });
 
         if (!mediaBuffer) {
-            await sock.sendMessage(chatId, { text: '❌ Failed to download media.' });
+            await sock.sendMessage(chatId, { 
+                text: 'Failed to download media. Please try again.'
+            });
             return;
         }
 
+        // Create temp directory if it doesn't exist
         const tmpDir = path.join(process.cwd(), 'tmp');
-        if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
+        if (!fs.existsSync(tmpDir)) {
+            fs.mkdirSync(tmpDir, { recursive: true });
+        }
 
+        // Generate temp file paths
         const tempId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
         tempInput = path.join(tmpDir, `temp_${tempId}`);
         tempOutput = path.join(tmpDir, `sticker_${tempId}.webp`);
         tempAudioOutput = path.join(tmpDir, `sticker_audio_${tempId}.ogg`);
-        tempStaticFrame = path.join(tmpDir, `static_frame_${tempId}.webp`);
 
+        // Write media to temp file
         fs.writeFileSync(tempInput, mediaBuffer);
 
+        // Check if media is animated (GIF or video)
         const isAnimated = !isAudioInput && (mediaMessage.mimetype?.includes('gif') || 
                           mediaMessage.mimetype?.includes('video') || 
                           mediaMessage.seconds > 0);
 
         let webpBuffer;
-
-        // ═══════════════════════════════════════════════════════
-        // 🎬 VIDEO: Parallel processing
-        // ═══════════════════════════════════════════════════════
-        if (isVideoInput) {
-            videoDuration = mediaMessage.seconds || CONFIG.MAX_VIDEO_DURATION;
-            console.log(`[sticker] 🎬 Video (${videoDuration}s)`);
-
-            const [animatedResult, audioResult, staticResult] = await Promise.allSettled([
-                buildAnimatedWebp(tempInput, tempOutput, {
-                    maxDuration: Math.min(CONFIG.MAX_VIDEO_DURATION, videoDuration),
-                }),
-                extractVideoAudio(tempInput, tempAudioOutput, {
-                    maxDuration: Math.min(CONFIG.MAX_VIDEO_DURATION, videoDuration),
-                }),
-                createStaticWebpFrame(mediaBuffer),
-            ]);
-
-            // Animated WebP
-            if (animatedResult.status === 'fulfilled' && fs.existsSync(tempOutput)) {
-                webpBuffer = fs.readFileSync(tempOutput);
-                console.log(`[sticker] ✅ Animated: ${(webpBuffer.length / 1024).toFixed(1)} KB`);
-            } else {
-                try {
-                    await buildAnimatedWebp(tempInput, tempOutput, { fps: 10, quality: 45, maxDuration: 3 });
-                    webpBuffer = fs.readFileSync(tempOutput);
-                } catch (e) {
-                    console.error('[sticker] ❌ Animated fallback failed:', e.message);
-                }
-            }
-
-            // Audio
-            if (audioResult.status === 'fulfilled' && fs.existsSync(tempAudioOutput)) {
-                const stats = fs.statSync(tempAudioOutput);
-                if (stats.size > 0) {
-                    extractedAudio = fs.readFileSync(tempAudioOutput);
-                    console.log(`[sticker] ✅ Audio: ${(stats.size / 1024).toFixed(1)} KB`);
-                }
-            }
-
-            // Static frame (for audio sticker cover)
-            if (staticResult.status === 'fulfilled' && Buffer.isBuffer(staticResult.value)) {
-                staticStickerImage = staticResult.value;
-                fs.writeFileSync(tempStaticFrame, staticStickerImage);
-                console.log(`[sticker] ✅ Static frame: ${(staticStickerImage.length / 1024).toFixed(1)} KB`);
-            }
-
-        // ═══════════════════════════════════════════════════════
-        // 🎵 AUDIO INPUT
-        // ═══════════════════════════════════════════════════════
-        } else if (isAudioInput) {
+        if (isAudioInput) {
             extractedAudio = await runFFmpegBuffer([
-                '-v', 'error', '-threads', '0',
+                '-v', 'error',
                 '-i', 'pipe:0',
-                '-vn', '-map_metadata', '-1',
+                '-vn',
+                '-map_metadata', '-1',
                 '-c:a', 'libopus',
-                '-b:a', CONFIG.AUDIO_BITRATE,
-                '-ar', String(CONFIG.AUDIO_SAMPLE_RATE),
+                '-b:a', '64k',
+                '-ar', '48000',
                 '-ac', '1',
                 '-f', 'ogg',
                 'pipe:1',
             ], mediaBuffer);
             webpBuffer = await createAudioStickerImage(extractedAudio);
-            staticStickerImage = webpBuffer;
+            audioStickerImage = webpBuffer;
             fs.writeFileSync(tempOutput, webpBuffer);
-
-        // ═══════════════════════════════════════════════════════
-        // 🖼️ IMAGE INPUT
-        // ═══════════════════════════════════════════════════════
         } else {
             const ffmpegCommand = isAnimated
-                ? `${ffmpegShell} -y -threads 0 -i "${tempInput}" -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=${CONFIG.VIDEO_FPS},pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 75 -compression_level 6 "${tempOutput}"`
-                : `${ffmpegShell} -y -threads 0 -i "${tempInput}" -vf "scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 75 -compression_level 6 "${tempOutput}"`;
+                ? `ffmpeg -i "${tempInput}" -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=15,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 75 -compression_level 6 "${tempOutput}"`
+                : `ffmpeg -i "${tempInput}" -vf "scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 75 -compression_level 6 "${tempOutput}"`;
+
             await new Promise((resolve, reject) => {
-                exec(ffmpegCommand, { timeout: CONFIG.FFMPEG_TIMEOUT, maxBuffer: 1024 * 1024 }, (error) => error ? reject(error) : resolve());
+                exec(ffmpegCommand, { timeout: 120000, maxBuffer: 1024 * 1024 }, (error) => {
+                    if (error) {
+                        console.error('FFmpeg error:', error);
+                        reject(error);
+                    } else resolve();
+                });
             });
             webpBuffer = fs.readFileSync(tempOutput);
         }
 
-        // Compression fallback
-        if (isAnimated && webpBuffer && webpBuffer.length > CONFIG.MAX_STICKER_SIZE) {
+        // If animated and output is too large, re-encode with harsher settings similar to stickercrop
+        if (isAnimated && webpBuffer.length > 1000 * 1024) {
             try {
-                await buildAnimatedWebp(tempInput, tempOutput, { fps: 8, quality: 30, maxDuration: 3, maxWidth: 320 });
-                webpBuffer = fs.readFileSync(tempOutput);
+                const tempOutput2 = path.join(tmpDir, `sticker_fallback_${Date.now()}.webp`);
+                // Detect large source to decide compression level
+                const fileSizeKB = mediaBuffer.length / 1024;
+                const isLargeFile = fileSizeKB > 5000; // 5MB
+                const fallbackCmd = isLargeFile
+                    ? `ffmpeg -y -i "${tempInput}" -t 2 -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=8,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 30 -compression_level 6 -b:v 100k -max_muxing_queue_size 1024 "${tempOutput2}"`
+                    : `ffmpeg -y -i "${tempInput}" -t 3 -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=12,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 45 -compression_level 6 -b:v 150k -max_muxing_queue_size 1024 "${tempOutput2}"`;
+                await new Promise((resolve, reject) => {
+                    exec(fallbackCmd, (error) => error ? reject(error) : resolve());
+                });
+                if (fs.existsSync(tempOutput2)) {
+                    webpBuffer = fs.readFileSync(tempOutput2);
+                    try { fs.unlinkSync(tempOutput2); } catch {}
+                }
             } catch {}
         }
 
-        // Add EXIF metadata
+        if (mediaMessage.mimetype?.includes('video')) {
+            try {
+                const extractAudioCommand = `ffmpeg -y -i "${tempInput}" -map 0:a:0 -vn -map_metadata -1 -c:a libopus -b:a 64k -ar 48000 -ac 1 -f ogg "${tempAudioOutput}"`;
+                await new Promise((resolve, reject) => {
+                    exec(extractAudioCommand, { timeout: 120000, maxBuffer: 1024 * 1024 }, (error) => {
+                        if (error) reject(error);
+                        else resolve();
+                    });
+                });
+
+                const audioStats = fs.statSync(tempAudioOutput);
+                if (audioStats.size > 0) {
+                    const videoAudio = fs.readFileSync(tempAudioOutput);
+                    try {
+                        audioStickerImage = await createAudioStickerVideoFrame(mediaBuffer);
+                    } catch {
+                        audioStickerImage = await createAudioStickerImage(videoAudio);
+                    }
+                    extractedAudio = videoAudio;
+                }
+            } catch (audioError) {
+                console.info('[sticker] Could not build video audio-sticker payload:', audioError?.message || audioError);
+            }
+        }
+        // Read the WebP file
+        webpBuffer = fs.readFileSync(tempOutput);
+
+        // If animated and output is too large, re-encode with harsher settings similar to stickercrop
+        if (isAnimated && webpBuffer.length > 1000 * 1024) {
+            try {
+                const tempOutput2 = path.join(tmpDir, `sticker_fallback_${Date.now()}.webp`);
+                // Detect large source to decide compression level
+                const fileSizeKB = mediaBuffer.length / 1024;
+                const isLargeFile = fileSizeKB > 5000; // 5MB
+                const fallbackCmd = isLargeFile
+                    ? `ffmpeg -y -i "${tempInput}" -t 2 -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=8,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 30 -compression_level 6 -b:v 100k -max_muxing_queue_size 1024 "${tempOutput2}"`
+                    : `ffmpeg -y -i "${tempInput}" -t 3 -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=12,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 45 -compression_level 6 -b:v 150k -max_muxing_queue_size 1024 "${tempOutput2}"`;
+                await new Promise((resolve, reject) => {
+                    exec(fallbackCmd, (error) => error ? reject(error) : resolve());
+                });
+                if (fs.existsSync(tempOutput2)) {
+                    webpBuffer = fs.readFileSync(tempOutput2);
+                    try { fs.unlinkSync(tempOutput2); } catch {}
+                }
+            } catch {}
+        }
+
+        // Add metadata using webpmux
         const img = new webp.Image();
         await img.load(webpBuffer);
+
+        // Create metadata
         const json = {
             'sticker-pack-id': crypto.randomBytes(32).toString('hex'),
             'sticker-pack-name': settings.packname || 'ʟᴏꜰᴛ☠',
             'emojis': ['☀️']
         };
+
+        // Create exif buffer
         const exifAttr = Buffer.from([0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x41, 0x57, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00]);
         const jsonBuffer = Buffer.from(JSON.stringify(json), 'utf8');
         const exif = Buffer.concat([exifAttr, jsonBuffer]);
         exif.writeUIntLE(jsonBuffer.length, 14, 4);
+
+        // Set the exif data
         img.exif = exif;
+
+        // Get the final buffer with metadata
         let finalBuffer = await img.save(null);
 
-        // Final safety
+        // Final safety: if still too large, make a tiny 320/256px pass
         if (isAnimated && finalBuffer.length > 900 * 1024) {
             try {
-                await buildAnimatedWebp(tempInput, tempOutput, { fps: 6, quality: 25, maxDuration: 2, maxWidth: 256 });
-                const smallWebp = fs.readFileSync(tempOutput);
-                const img2 = new webp.Image();
-                await img2.load(smallWebp);
-                const exifAttr2 = Buffer.from([0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x41, 0x57, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00]);
-                const jsonBuffer2 = Buffer.from(JSON.stringify(json), 'utf8');
-                const exif2 = Buffer.concat([exifAttr2, jsonBuffer2]);
-                exif2.writeUIntLE(jsonBuffer2.length, 14, 4);
-                img2.exif = exif2;
-                finalBuffer = await img2.save(null);
+                const tempOutput3 = path.join(tmpDir, `sticker_small_${Date.now()}.webp`);
+                const smallCmd = `ffmpeg -y -i "${tempInput}" -t 2 -vf "scale=320:320:force_original_aspect_ratio=decrease,fps=8,pad=320:320:(ow-iw)/2:(oh-ih)/2:color=#00000000" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 30 -compression_level 6 -b:v 80k -max_muxing_queue_size 1024 "${tempOutput3}"`;
+                await new Promise((resolve, reject) => {
+                    exec(smallCmd, (error) => error ? reject(error) : resolve());
+                });
+                if (fs.existsSync(tempOutput3)) {
+                    const smallWebp = fs.readFileSync(tempOutput3);
+                    const img2 = new webp.Image();
+                    await img2.load(smallWebp);
+                    const json2 = {
+                        'sticker-pack-id': crypto.randomBytes(32).toString('hex'),
+                        'sticker-pack-name': settings.packname || 'ʟᴏꜰᴛ☠',
+                        'emojis': ['🌟']
+                    };
+                    const exifAttr2 = Buffer.from([0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x41, 0x57, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00]);
+                    const jsonBuffer2 = Buffer.from(JSON.stringify(json2), 'utf8');
+                    const exif2 = Buffer.concat([exifAttr2, jsonBuffer2]);
+                    exif2.writeUIntLE(jsonBuffer2.length, 14, 4);
+                    img2.exif = exif2;
+                    finalBuffer = await img2.save(null);
+                    try { fs.unlinkSync(tempOutput3); } catch {}
+                }
             } catch {}
         }
 
-        // Validate
-        const isValidWebp = Buffer.isBuffer(finalBuffer)
-            && finalBuffer.length > 12
-            && finalBuffer.slice(0, 4).toString('ascii') === 'RIFF'
-            && finalBuffer.slice(8, 12).toString('ascii') === 'WEBP';
-        if (!isValidWebp) throw new Error('Invalid WebP output');
-
-        // ═══════════════════════════════════════════════════════
-        // 📤 SEND
-        // ═══════════════════════════════════════════════════════
-
-        // 🎵 Audio present → send audio sticker FIRST (kama iEnz)
-        if (extractedAudio && staticStickerImage) {
-            console.log(`[sticker] 📤 Sending AUDIO STICKER...`);
-            try {
-                const result = await sendAudioSticker(
-                    sock,
-                    chatId,
-                    staticStickerImage,
-                    extractedAudio
-                );
-                const sentId = typeof result === 'string'
-                    ? result
-                    : result?.key?.id || result?.messageId || null;
-                console.log(`[sticker] ✅ Audio sticker sent (id: ${sentId || 'unknown'})`);
-            } catch (audioErr) {
-                console.error('[sticker] ❌ Audio sticker FAILED:', audioErr.message);
-                console.error('[sticker] Stack:', audioErr.stack?.slice(0, 500));
-            }
-
-            // Kama ni video, tuma pia animated sticker (optional)
-            if (isVideoInput && finalBuffer) {
-                try {
-                    await sock.sendMessage(chatId, {
-                        sticker: finalBuffer
-                    }, { quoted: messageToQuote });
-                    console.log(`[sticker] ✅ Animated sticker also sent`);
-                } catch (e) {
-                    console.warn('[sticker] Animated fallback failed:', e.message);
-                }
-            }
+        if (extractedAudio) {
+            const result = await sendAudioSticker(sock, chatId, audioStickerImage || webpBuffer, extractedAudio);
+            console.log('[sticker] Audio sticker relayed as one message:', result?.key?.id || result?.messageId || 'sent');
         } else {
-            // Hakuna audio → tuma sticker ya kawaida tu
             await sock.sendMessage(chatId, {
                 sticker: finalBuffer
             }, { quoted: messageToQuote });
-            console.log(`[sticker] ✅ Regular sticker sent`);
         }
 
-        console.log(`[sticker] 📊 Total: ${Date.now() - startTime}ms`);
-
-        // Cleanup
+        // Cleanup temp files
         try {
-            for (const f of [tempInput, tempOutput, tempAudioOutput, tempStaticFrame]) {
-                if (f && fs.existsSync(f)) fs.unlinkSync(f);
+            for (const tempFile of [tempInput, tempOutput, tempAudioOutput]) {
+                if (tempFile && fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
             }
-        } catch {}
+        } catch (err) {
+            console.error('Error cleaning up temp files:', err);
+        }
 
     } catch (error) {
         console.error('Error in sticker command:', error);
-        for (const f of [tempInput, tempOutput, tempAudioOutput, tempStaticFrame]) {
-            try { if (f && fs.existsSync(f)) fs.unlinkSync(f); } catch {}
+        for (const tempFile of [tempInput, tempOutput, tempAudioOutput]) {
+            try {
+                if (tempFile && fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
+            } catch (cleanupError) {
+                console.error('Error cleaning up temp file:', cleanupError?.message || cleanupError);
+            }
         }
-        await sock.sendMessage(chatId, { text: `❌ Failed: ${error.message?.substring(0, 100) || ''}` });
+        await sock.sendMessage(chatId, { 
+            text: 'Failed to create sticker! Try again later.'
+        });
     }
 }
 
@@ -776,8 +717,10 @@ module.exports = stickerCommand;
 module.exports.name = 'sticker';
 module.exports.aliases = ['s', 'stick'];
 module.exports.category = 'converter';
-module.exports.desc = 'Convert image/video/audio to sticker (video → animated + audio)';
+module.exports.desc = 'Convert image/video to sticker and embed video or quoted audio';
 module.exports.description = module.exports.desc;
 module.exports.execute = stickerCommand;
+
+// Premium sticker command (inject metadata)
 module.exports.stickerPremium = stickerPremiumCommand;
 module.exports.stickerPremiumCommand = stickerPremiumCommand;
