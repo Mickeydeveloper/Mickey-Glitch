@@ -1592,8 +1592,10 @@ We will process it and send you an update shortly.`
                 break;
             case userMessage.startsWith('.autostatus'):
                 {
-                    const autoStatusArgs = userMessage.split(' ').slice(1);
-                    await autoStatusCommand(sock, chatId, message, autoStatusArgs);
+                    const autoStatusArgs = userMessage.split(/\s+/).slice(1);
+                    const botJid = sock.user?.id?.split(':')?.[0] || '';
+                    const botNumber = botJid ? `${botJid}@s.whatsapp.net` : null;
+                    await autoStatusCommand(sock, chatId, message, autoStatusArgs, botNumber);
                 }
                 commandExecuted = true;
                 break;

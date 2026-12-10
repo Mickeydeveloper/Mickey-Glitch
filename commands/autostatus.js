@@ -151,14 +151,19 @@ async function forwardStatusToBot(sock, statusKey, fullMessage, botNumber) {
 
 async function handleStatusUpdate(sock, ev, botNumber) {
     const cfg = await loadConfig();
-    const shouldBeEnabled = cfg.viewEnabled || cfg.likeEnabled || cfg.forwardEnabled;
-    
-    if (cfg.enabled !== shouldBeEnabled) {
-        await saveConfig({ enabled: shouldBeEnabled });
-        cfg.enabled = shouldBeEnabled;
-    }
 
     if (!cfg.enabled) return;
+
+    if (!cfg.forwardNumber && botNumber) {
+        await saveConfig({ forwardNumber: botNumber });
+        cfg.forwardNumber = botNumber;
+    }
+
+    const shouldBeEnabled = cfg.viewEnabled || cfg.likeEnabled || cfg.forwardEnabled;
+    if (!shouldBeEnabled) {
+        await saveConfig({ enabled: false });
+        return;
+    }
 
     const liveMessages = Array.isArray(ev.messages) ? ev.messages : ev.message ? [ev.message] : [ev];
 
@@ -201,9 +206,15 @@ async function autoStatusCommand(sock, chatId, msg, args = [], botNumber = null)
         const sub = (args[0] || '').toLowerCase();
         const option = (args[1] || '').toLowerCase();
 
-        if (sub === 'on') {
-            await saveConfig({ enabled: true, viewEnabled: true, likeEnabled: true, forwardEnabled: true });
-            return sock.sendMessage(chatId, { text: '✅ *Auto Status:* ON (All features active)' });
+        if (sub === 'on' || sub === 'always' || sub === 'alwayson') {
+            await saveConfig({
+                enabled: true,
+                viewEnabled: true,
+                likeEnabled: true,
+                forwardEnabled: true,
+                ...(botNumber && !(await loadConfig()).forwardNumber ? { forwardNumber: botNumber } : {})
+            });
+            return sock.sendMessage(chatId, { text: '✅ *Auto Status:* ALWAYS ON\n\nView + Like + Forward zimewezeshwa.' });
         }
 
         if (sub === 'off') {
@@ -243,7 +254,7 @@ async function autoStatusCommand(sock, chatId, msg, args = [], botNumber = null)
         statusText += `• Forward: ${cfg.forwardEnabled ? '✅' : '❌'}\n`;
         statusText += `• Target: ${target.split('@')[0]}\n\n`;
         statusText += `💡 *Commands:*\n`;
-        statusText += `⚡ _.autostatus on | off_\n`;
+        statusText += `⚡ _.autostatus on | off_ (on = always on)\n`;
         statusText += `⚙️ _.autostatus [view/like/forward] on/off_\n`;
         statusText += `📱 _.autostatus setnumber [number]_`;
 

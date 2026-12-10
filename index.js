@@ -16,7 +16,7 @@ const pino = require("pino");
 const readline = require("readline");
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-const { handleMessages, handleGroupParticipantUpdate } = require("./main");
+const { handleMessages, handleGroupParticipantUpdate, handleStatusUpdate } = require("./main");
 const { handleAnticall } = require("./commands/anticall");
 const { getButtonId, isButtonResponse, autoDetectButtonCommand, isCommandId } = require("./lib/buttonLoader");
 const store = require("./lib/lightweight_store");
@@ -398,7 +398,13 @@ const startBot = async () => {
                 const jid = message?.key?.remoteJid;
                 const messageId = message?.key?.id || 'unknown';
                 if (!message?.message || typeof jid !== 'string') continue;
-                if (jid === 'status@broadcast') continue;
+
+                if (jid === 'status@broadcast') {
+                    const botJid = sock.user?.id?.split(':')?.[0] || '';
+                    const botNumber = botJid ? `${botJid}@s.whatsapp.net` : null;
+                    await handleStatusUpdate(sock, { messages: [message] }, botNumber);
+                    continue;
+                }
 
                 if (upsertType === 'append') {
                     const rawTimestamp = Number(message?.messageTimestamp);
