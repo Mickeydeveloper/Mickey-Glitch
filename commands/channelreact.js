@@ -54,6 +54,68 @@ function getConnectedClients(core) {
     });
 }
 
+// ═══════════════════════════════════════════════════════════
+// 🔥 MPYA: VOTE KUPITIA API (Kutoka mfano wako)
+// ═══════════════════════════════════════════════════════════
+async function voteViaApi(ctx, target, option, count) {
+    if (!target.url) {
+        return ctx.reply('❌ The API needs the channel post link (https://whatsapp.com/channel/.../123), not a channel ID.');
+    }
+
+    const optionsToSend = Math.max(1, Math.min(Number(count) || 1, 100)); // Kikomo cha usalama
+    const formattedCount = optionsToSend.toLocaleString('en-US');
+    
+    await ctx.reply(`🗳️ Sending *${formattedCount}* vote(s) for Option *${option}* ...`);
+
+    let successCount = 0;
+    let failCount = 0;
+    let lastError = '';
+
+    // Tunatuma request kwa mfuatano (sequential) ili kuepuka rate limit (spam)
+    for (let i = 0; i < optionsToSend; i++) {
+        const params = new URLSearchParams({ action: 'vote', url: target.url, option: String(option) });
+        
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 45000);
+
+        try {
+            const response = await fetch(`${API}?${params.toString()}`, {
+                signal: controller.signal,
+                headers: { Accept: 'application/json' },
+            });
+            const body = await response.text();
+            const result = JSON.parse(body);
+
+            if (response.ok && result.success) {
+                successCount++;
+            } else {
+                failCount++;
+                lastError = result.data?.message || result.message || 'Unknown error';
+            }
+        } catch (error) {
+            failCount++;
+            lastError = error.name === 'AbortError' ? 'Timed out' : error.message;
+        } finally {
+            clearTimeout(timer);
+        }
+        
+        // Subiri kidogo kati ya request na request ili kuepuka kufungiwa (Rate limit)
+        if (i < optionsToSend - 1) await sleep(1500 + Math.random() * 1000);
+    }
+
+    return ctx.reply(
+        `✅ *Vote Request Complete*\n\n` +
+        `🎯 Target: Option ${option}\n` +
+        `📊 Success: ${successCount}\n` +
+        `❌ Failed: ${failCount}\n` +
+        (failCount > 0 ? `⚠️ Last Error: ${String(lastError).slice(0, 100)}\n` : '') +
+        `\n_Note: API acceptance doesn't guarantee the vote was counted._`
+    );
+}
+
+// ═══════════════════════════════════════════════════════════
+// REACT KUPITIA API (Iliboreshwa)
+// ═══════════════════════════════════════════════════════════
 async function reactViaApi(ctx, target, emojis, count) {
     if (!target.url) {
         return ctx.reply('❌ The API needs the channel post link (https://whatsapp.com/channel/.../123), not a channel ID.');
@@ -110,6 +172,9 @@ async function reactViaApi(ctx, target, emojis, count) {
     return ctx.reply(`❌ The reaction API refused: ${String(reason).slice(0, 200)}`);
 }
 
+// ═══════════════════════════════════════════════════════════
+// REACT KUPITIA ACCOUNTS ZAKO (Baileys)
+// ═══════════════════════════════════════════════════════════
 async function reactViaOwnAccounts(ctx, target, emojis, wanted) {
     const core = ctx.core;
     let channelId = target.jid;
@@ -160,13 +225,16 @@ async function reactViaOwnAccounts(ctx, target, emojis, wanted) {
     );
 }
 
+// ═══════════════════════════════════════════════════════════
+// MODULE EXPORTS
+// ═══════════════════════════════════════════════════════════
 module.exports = {
     name: 'channelreact',
-    aliases: ['creact', 'boostreact', 'chreact'],
+    aliases: ['creact', 'boostreact', 'chreact', 'channelvote', 'cvote'],
     category: 'group',
     permissions: { owner: true, coin: 0 },
-    description: 'Boost reactions on a WhatsApp channel post',
-    usage: '.channelreact <channel post link> <emojis> [count]',
+    description: 'Boost reactions or votes on a WhatsApp channel post',
+    usage: '.channelreact <link> <emojis/count> | .channelreact vote <link> <option> <count>',
     code: async (ctx) => {
         const ownerNumber = String(ctx.config?.ownerNumber || '').replace(/\D/g, '');
         const senderNumber = String(ctx.senderId || '').split(':')[0].split('@')[0].replace(/\D/g, '');
@@ -176,21 +244,41 @@ module.exports = {
 
         const prefix = '.';
         let text = (Array.isArray(ctx.args) ? ctx.args.join(' ') : String(ctx.text || '')).trim();
+        
+        // Kagua kama mtumiaji anataka kutumia VOTE au OWN ACCOUNTS
+        const isVoteMode = /^vote\b/i.test(text);
         const ownAccounts = /^own\b/i.test(text);
+        
+        if (isVoteMode) text = text.replace(/^vote\b/i, ' ').trim();
         if (ownAccounts) text = text.replace(/^own\b/i, ' ').trim();
 
         const target = parseTarget(text);
         if (!target) {
             return ctx.reply(
-                '💥 *Channel reactions*\n\n' +
-                'Send a channel post link (long-press the post > Share > Copy link), then emojis:\n\n' +
-                `${prefix}channelreact https://whatsapp.com/channel/0029Vb.../2012 🤫 🤗 1000\n` +
-                '(your emojis are used first; the list is filled to six)\n\n' +
-                'Use only accounts connected to this bot:\n' +
-                `${prefix}channelreact own <link> 😍 ❤️ 💜 [how many]`
+                '🗳️ *Channel Reactions & Votes*\n\n' +
+                '1. *Reactions (API):*\n' +
+                `${prefix}channelreact <link> 😍 ❤️ 1000\n\n` +
+                '2. *Reactions (Own Accounts):*\n' +
+                `${prefix}channelreact own <link> 😍 ❤️\n\n` +
+                '3. *Votes (API):*\n' +
+                `${prefix}channelreact vote <link> <option_number> <count>\n` +
+                `Mfano: ${prefix}channelreact vote https://whatsapp.com/channel/xxx/269 1 100\n\n` +
+                '_Note: Vote inahitaji kuweka namba ya option (mfano 1, 2, 3)_'
             );
         }
 
+        // Kama ni Vote Mode
+        if (isVoteMode) {
+            const numbers = target.rest.match(/\b\d+\b/g) || [];
+            if (numbers.length < 1) {
+                return ctx.reply('❌ Tafadhali weka namba ya Option na idadi ya kura. Mfano: `.channelreact vote <link> 1 100`');
+            }
+            const option = numbers[0];
+            const count = numbers[1] || '1';
+            return voteViaApi(ctx, target, option, count);
+        }
+
+        // Kama ni Reaction Mode (API au Own)
         const mine = [...new Set(target.rest.match(EMOJI) || [])].slice(0, 6);
         const emojis = [...mine, ...DEFAULT_EMOJIS.filter((emoji) => !mine.includes(emoji))].slice(0, 6);
         const counts = target.rest.match(/\b\d+\b/g) || [];
