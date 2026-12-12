@@ -12,15 +12,16 @@ async function createLiveStreamProxy(sourceUrl) {
     return new Promise((resolve, reject) => {
         const ffmpegPath = process.env.FFMPEG_PATH || require('ffmpeg-static') || 'ffmpeg';
         
-        // 🔥 TUMIA VIGEZO VYA KULAZIMISHA FFMPEG ISOME STREAM
+        // 🔥 VIGEZO VYA KULAZIMISHA FFMPEG ISOME STREAM (Kuzuia Code 8)
         const ffmpeg = spawn(ffmpegPath, [
-            // Lazimisha ffmpeg isome link yoyote (hata kama ina alama maalum)
-            '-allowed_extensions', 'ALL', 
-            '-extension_picky', 'false',
-            // Ongeza User-Agent ya Browser ili BBC isikatae request
-            '-user_agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            '-referer', 'https://www.bbc.com/',
-            // Weka buffer ndogo ili kuanza haraka
+            '-hide_banner',
+            '-loglevel', 'error',
+            // 1. Zima ulinzi wa extension_picky (Inasoma link yoyote)
+            '-extension_picky', '0', 
+            '-allowed_extensions', 'ALL',
+            // 2. Weka Header za BBC (Kuzuia kukataliwa)
+            '-headers', 'Origin: https://www.bbc.com\r\nReferer: https://www.bbc.com/\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n',
+            // 3. Ongeza muda wa kusoma stream (buffer)
             '-analyzeduration', '10M',
             '-probesize', '10M',
             '-i', sourceUrl,
@@ -31,7 +32,6 @@ async function createLiveStreamProxy(sourceUrl) {
         ]);
 
         let isResolved = false;
-        let hasStarted = false;
 
         // Kama ffmpeg inatoa data (stdout), inamaanisha imefanikiwa kusoma stream
         ffmpeg.stdout.on('data', () => {
@@ -43,11 +43,7 @@ async function createLiveStreamProxy(sourceUrl) {
 
         // Rekodi stderr ili tuone kama kuna tatizo
         ffmpeg.stderr.on('data', (data) => {
-            const msg = data.toString();
-            // Kama tunaona 'Stream #' au 'Output #', inamaanisha imeanza vizuri
-            if (msg.includes('Stream #') || msg.includes('Output #')) {
-                hasStarted = true;
-            }
+            console.error('[FFMPEG ERROR]', data.toString().trim());
         });
 
         ffmpeg.on('error', (err) => {
@@ -63,7 +59,7 @@ async function createLiveStreamProxy(sourceUrl) {
 
         // Subiri hadi sekunde 15 kama stream haijaanza
         setTimeout(() => {
-            if (!isResolved && !hasStarted) {
+            if (!isResolved) {
                 ffmpeg.kill('SIGKILL');
                 reject(new Error('Muda wa kusubiri stream umeisha (Timeout). Link ya BBC haijajibu.'));
             }
@@ -80,7 +76,6 @@ async function liveCallCommand(sock, chatId, message, args = []) {
         return;
     }
 
-    // Matumizi: .livecall <namba> [custom_m3u8_url]
     const phoneNumber = String(args[0] || '').replace(/\D/g, '');
     const customUrl = args[1] || DEFAULT_LIVE_URL;
 
