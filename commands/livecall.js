@@ -2,27 +2,25 @@ const path = require('path');
 const { spawnSync, spawn } = require('child_process');
 const isOwnerOrSudo = require('../lib/isOwner');
 
-// Link ya BBC News Live uliyotoa
-const DEFAULT_LIVE_URL = 'https://vs-hls-push-ww-live.akamaized.net/x=4/i=urn:bbc:pips:service:bbc_news_channel_hd/t=3840/v=pv14/b=5070016/main.m3u8';
-const MAX_CALL_DURATION_SECONDS = Number(process.env.CALL_MAX_DURATION_SECONDS || 3600); // Default: Saa 1
+// Link ya BBC News Live
+const DEFAULT_LIVE_URL = 'https://vs-hls-push-ww-live.akamaized.net/x=4/i=urn:pcb:pips:service:bbc_news_channel_hd/t=3840/v=pv14/b=5070016/main.m3u8';
 
 const activeSockets = new WeakSet();
 const voipManagers = new WeakMap();
 
 /**
  * Inatengeneza Local Proxy ya Live Stream (HLS to MPEG-TS)
- * Hii inasaidia Baileys kusoma stream vizuri bila kukatika (buffering).
  */
 async function createLiveStreamProxy(sourceUrl) {
     return new Promise((resolve, reject) => {
         const ffmpegPath = process.env.FFMPEG_PATH || require('ffmpeg-static') || 'ffmpeg';
         
-        // Tunatumia ffmpeg kupokea HLS (.m3u8) na kuitoa kama MPEG-TS (pipe:1)
+        // Tunatumia ffmpeg kupokea HLS (.m3u8) na kuitoa kama MPEG-TS
         const ffmpeg = spawn(ffmpegPath, [
             '-i', sourceUrl,
-            '-c:v', 'copy',      // Copy video codec (ili kuepuka CPU kubwa)
+            '-c:v', 'copy',      // Copy video codec (Spare CPU)
             '-c:a', 'aac',       // Convert audio to AAC
-            '-f', 'mpegts',      // Output format inayokubalika kirahisi
+            '-f', 'mpegts',      // Output format
             'pipe:1'
         ]);
 
@@ -30,10 +28,11 @@ async function createLiveStreamProxy(sourceUrl) {
 
         ffmpeg.stderr.on('data', (data) => {
             const msg = data.toString();
+            // Subiri hadi FFmpeg ianze kupata data
             if (msg.includes('Stream #') || msg.includes('Output #')) {
                 if (!isResolved) {
                     isResolved = true;
-                    resolve(ffmpeg); // Stream ipo tayari
+                    resolve(ffmpeg); 
                 }
             }
         });
@@ -57,14 +56,13 @@ async function liveCallCommand(sock, chatId, message, args = []) {
         return;
     }
 
-    // Matumizi: .livecall <namba> [sekunde] [custom_m3u8_url]
+    // Matumizi: .livecall <namba> [custom_m3u8_url]
     const phoneNumber = String(args[0] || '').replace(/\D/g, '');
-    const durationSeconds = Number(args[1] || 60);
-    const customUrl = args[2] || DEFAULT_LIVE_URL;
+    const customUrl = args[1] || DEFAULT_LIVE_URL;
 
-    if (!/^\d{8,15}$/.test(phoneNumber) || !Number.isInteger(durationSeconds) || durationSeconds < 10) {
+    if (!/^\d{8,15}$/.test(phoneNumber)) {
         await sock.sendMessage(chatId, {
-            text: `Matumizi: .livecall <namba> [sekunde] [m3u8_url]\nMfano: .livecall 255712345678 60`,
+            text: `Matumizi: .livecall <namba> [m3u8_url]\nMfano: .livecall 255712345678`,
         }, { quoted: message });
         return;
     }
@@ -76,6 +74,7 @@ async function liveCallCommand(sock, chatId, message, args = []) {
 
     activeSockets.add(sock);
     let ffmpegProcess = null;
+    let call = null;
 
     try {
         const ffmpegPath = process.env.FFMPEG_PATH || require('ffmpeg-static') || 'ffmpeg';
@@ -101,18 +100,17 @@ async function liveCallCommand(sock, chatId, message, args = []) {
                 maxCallsPerHour: 6,
                 maxCallsPerDay: 12,
                 minIntervalMs: 10000,
-                voipLogLevel: 'silent', // Punguza logs zisizohitajika
+                voipLogLevel: 'silent', 
             });
             voipManagers.set(sock, voip);
         }
         await voip.listen();
 
         // 3. Piga Call ukitumia Stream ya FFmpeg
-        // Tunapitisha 'pipe:0' au stream pipe moja kwa moja
-        const call = await voip.call(phoneNumber, 'pipe:0', '720p', {
+        call = await voip.call(phoneNumber, 'pipe:0', '720p', {
             video: true,
             autoEndCall: false,
-            inputStream: ffmpegProcess.stdout // Hapa tunasambaza live data
+            inputStream: ffmpegProcess.stdout 
         });
 
         call.on('ringing', () => {
@@ -120,35 +118,39 @@ async function liveCallCommand(sock, chatId, message, args = []) {
         });
         
         call.on('connected', () => {
-            void sock.sendMessage(chatId, { text: '✅ Live Call imeunganishwa! Channel inatiririka sasa.' }).catch(() => {});
+            void sock.sendMessage(chatId, { text: '✅ Live Call imeunganishwa! Channel inatiririka sasa.\n_(Call itaendelea mpaka mtumiaji akate)_' }).catch(() => {});
         });
 
         let callError = null;
-        const hangupCall = () => {
-            if (ffmpegProcess) ffmpegProcess.kill('SIGKILL');
-            void call.hangup().catch(() => {});
+        
+        // Function ya kufunga kila kitu vizuri
+        const cleanup = () => {
+            if (ffmpegProcess) {
+                try { ffmpegProcess.kill('SIGKILL'); } catch(e){}
+                ffmpegProcess = null;
+            }
         };
 
         call.on('error', (error) => {
             callError = error;
-            hangupCall();
+            cleanup();
         });
 
-        const durationTimer = setTimeout(() => {
-            hangupCall();
-        }, durationSeconds * 1000);
-
+        // 4. Subiri hadi mtumiaji akate (ended event)
         const reason = await new Promise((resolve) => {
             call.once('ended', resolve);
-        }).finally(() => clearTimeout(durationTimer));
+        });
+
+        cleanup(); // Futa ffmpeg mara tu call inapokatika
 
         if (callError) throw callError;
 
-        await sock.sendMessage(chatId, { text: `📴 Live Call imeisha (${reason}).` }, { quoted: message });
+        await sock.sendMessage(chatId, { text: `📴 Live Call imekatwa na mtumiaji (${reason}).` }, { quoted: message });
 
     } catch (error) {
         console.error('[LIVECALL] Error:', error?.message || error);
-        if (ffmpegProcess) ffmpegProcess.kill('SIGKILL');
+        if (ffmpegProcess) try { ffmpegProcess.kill('SIGKILL'); } catch(e){}
+        
         await sock.sendMessage(chatId, {
             text: `❌ Imeshindikana kupiga Live Call: ${error?.message || 'hitilafu isiyojulikana'}.`,
         }, { quoted: message });
@@ -157,7 +159,7 @@ async function liveCallCommand(sock, chatId, message, args = []) {
     }
 }
 
-liveCallCommand.description = 'Piga Live Call ya Channel (M3U8) kwenye WhatsApp (owner/sudo pekee)';
+liveCallCommand.description = 'Piga Live Call ya Channel (Inaendelea mpaka mtumiaji akate)';
 liveCallCommand.category = 'OWNER';
 liveCallCommand.aliases = ['livecall', 'lcall'];
 
