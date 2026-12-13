@@ -33,7 +33,7 @@ try {
 // ─── ──────────────────────────────────────────────────────────────────────
 
 const SMS_COST_CREDITS = 30;
-const DEFAULT_API_KEY = 'tapsa_98c85dd9a2d56c4b42b3abc497d00da6209d8b874ca320129900bc234db47cf2';
+const DEFAULT_API_KEY = 'tapsa_dc671e7b91c58f695b609b219dbbab3cd0606d1e258e760b29b17f065468180f';
 const DEFAULT_SENDER_ID = 'MICKEY';
 const API_BASE_URL = (process.env.SMSTAPSA_BASE_URL || 'https://api.smstapsa.my.id').replace(/\/+$/, '');
 
