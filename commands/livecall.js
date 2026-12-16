@@ -11,17 +11,18 @@ const voipManagers = new WeakMap();
 async function createLiveStreamProxy(sourceUrl) {
     return new Promise((resolve, reject) => {
         const ffmpegPath = process.env.FFMPEG_PATH || require('ffmpeg-static') || 'ffmpeg';
-        
-        // 🔥 VIGEZO VYA KULAZIMISHA FFMPEG ISOME STREAM (Kuzuia Code 8)
+
+        let stderr = '';
         const ffmpeg = spawn(ffmpegPath, [
             '-hide_banner',
             '-loglevel', 'error',
-            // 1. Zima ulinzi wa extension_picky (Inasoma link yoyote)
-            '-extension_picky', '0', 
+            // HLS/HTTP input options must appear before -i.
             '-allowed_extensions', 'ALL',
-            // 2. Weka Header za BBC (Kuzuia kukataliwa)
+            '-reconnect', '1',
+            '-reconnect_streamed', '1',
+            '-reconnect_delay_max', '5',
+            '-rw_timeout', '15000000',
             '-headers', 'Origin: https://www.bbc.com\r\nReferer: https://www.bbc.com/\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n',
-            // 3. Ongeza muda wa kusoma stream (buffer)
             '-analyzeduration', '10M',
             '-probesize', '10M',
             '-i', sourceUrl,
@@ -43,7 +44,7 @@ async function createLiveStreamProxy(sourceUrl) {
 
         // Rekodi stderr ili tuone kama kuna tatizo
         ffmpeg.stderr.on('data', (data) => {
-            console.error('[FFMPEG ERROR]', data.toString().trim());
+            stderr = `${stderr}${data.toString()}`.slice(-4000);
         });
 
         ffmpeg.on('error', (err) => {
@@ -53,17 +54,19 @@ async function createLiveStreamProxy(sourceUrl) {
         ffmpeg.on('close', (code) => {
             if (!isResolved) { 
                 isResolved = true; 
-                reject(new Error(`FFmpeg imefungwa (Code: ${code}). Link ya BBC inaweza kuwa na kizuizi au haipatikani.`)); 
+                const details = stderr.trim().split('\n').slice(-3).join(' ').slice(-500);
+                reject(new Error(`FFmpeg imefungwa (Code: ${code})${details ? `: ${details}` : '. Hakuna data iliyopokelewa kutoka stream.'}`)); 
             }
         });
 
         // Subiri hadi sekunde 15 kama stream haijaanza
         setTimeout(() => {
             if (!isResolved) {
+                isResolved = true;
                 ffmpeg.kill('SIGKILL');
                 reject(new Error('Muda wa kusubiri stream umeisha (Timeout). Link ya BBC haijajibu.'));
             }
-        }, 15000);
+        }, 30000).unref?.();
     });
 }
 
