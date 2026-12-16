@@ -79,7 +79,8 @@ async function send(sock, chatId, webp, opus) {
     const sticker = Buffer.concat([
         Buffer.from(proto.Message.StickerMessage.encode(proto.Message.StickerMessage.create({
             ...s, mimetype: 'image/webp', width: 512, height: 512,
-            isAnimated: false, stickerSentTs: Date.now(),
+            isAnimated: webp.toString('ascii', 12, 16) === 'VP8X' && (webp[20] & 2) !== 0,
+            stickerSentTs: Date.now(),
         })).finish()),
         ld(17, Buffer.concat([domain(s.mediaKey), ld(82, varint(13001))])),
     ]);
@@ -91,54 +92,78 @@ async function send(sock, chatId, webp, opus) {
     return sock.relayMessage(chatId, payload, {});
 }
 
+// Video: sticker inayocheza. Audio: menu.jpg au waveform
+async function makeSticker(input, output, isVideo) {
+    const size = 'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000';
+    if (!isVideo) {
+        const menu = path.join(process.cwd(), 'media', 'menu.jpg');
+        const hasMenu = await fs.access(menu).then(() => true, () => false);
+        return ffmpeg(hasMenu
+            ? ['-i', menu, '-frames:v', '1', '-vf', size, '-c:v', 'libwebp', output]
+            : ['-i', input, '-filter_complex', 'showwavespic=s=512x512:colors=0x40d6b0', '-frames:v', '1', '-c:v', 'libwebp', output]);
+    }
+    // Punguza ubora hadi sticker iwe chini ya 1 MB
+    for (const [sec, fps, quality] of [[6, 12, 50], [5, 8, 35], [3, 8, 20]]) {
+        await ffmpeg(['-i', input, '-t', String(sec), '-an', '-vf', `fps=${fps},${size}`,
+            '-c:v', 'libwebp', '-loop', '0', '-quality', String(quality), output]);
+        if ((await fs.stat(output)).size < 1000 * 1024) return;
+    }
+}
+
 async function audioStickerCommand(sock, chatId, message) {
+    console.log('[audiosticker] command imefika');
     const reply = (text) => sock.sendMessage(chatId, { text }, { quoted: message });
-
-    const own = normalizeMessageContent(message.message);
-    const ctx = own?.extendedTextMessage?.contextInfo;
-    const target = ctx?.quotedMessage
-        ? { key: { remoteJid: chatId, id: ctx.stanzaId, participant: ctx.participant }, message: ctx.quotedMessage }
-        : message;
-
-    const video = normalizeMessageContent(target.message)?.videoMessage;
-    if (!video) return reply('Reply video kisha andika .vsticker');
-
     let dir;
     try {
-        dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vsticker-'));
-        const input = path.join(dir, 'in.mp4');
-        const image = path.join(dir, 'frame.webp');
+        const own = normalizeMessageContent(message.message);
+        const ctx = own?.extendedTextMessage?.contextInfo;
+        if (!ctx?.quotedMessage) return await reply('Reply video au audio kisha andika .audiosticker');
+
+        const target = {
+            key: { remoteJid: chatId, id: ctx.stanzaId, participant: ctx.participant },
+            message: ctx.quotedMessage,
+        };
+        const content = normalizeMessageContent(ctx.quotedMessage);
+        const isVideo = !!content?.videoMessage;
+        if (!isVideo && !content?.audioMessage) return await reply('Hiyo sio video wala audio.');
+
+        await sock.sendMessage(chatId, { react: { text: '⏳', key: message.key } });
+
+        dir = await fs.mkdtemp(path.join(os.tmpdir(), 'audiosticker-'));
+        const input = path.join(dir, 'input');
+        const image = path.join(dir, 'sticker.webp');
         const audio = path.join(dir, 'audio.ogg');
 
-        const buffer = await downloadMediaMessage(target, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage });
-        // Faili (sio pipe): MP4 nyingi zinafeli zikisomwa kupitia pipe
+        const buffer = await downloadMediaMessage({ ...target, message: content }, 'buffer', {},
+            { reuploadRequest: sock.updateMediaMessage });
         await fs.writeFile(input, buffer);
 
         try {
             await ffmpeg(['-i', input, '-map', '0:a:0', '-vn', '-map_metadata', '-1',
                 '-c:a', 'libopus', '-b:a', '64k', '-ar', '48000', '-ac', '1', audio]);
         } catch (e) {
-            console.error('[vsticker audio]', e.message);
-            return reply('❌ Sikuweza kutoa sauti. Huenda video haina audio.');
+            console.error('[audiosticker audio]', e.message);
+            return await reply('❌ Sikuweza kutoa sauti: ' + e.message.slice(-200));
         }
 
-        await ffmpeg(['-i', input, '-frames:v', '1', '-vf',
-            'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000',
-            '-c:v', 'libwebp', '-quality', '80', image]);
+        await makeSticker(input, image, isVideo);
 
-        await send(sock, chatId, await fs.readFile(image), await fs.readFile(audio));
+        // Ujumbe MMOJA: sticker yenye sauti (alama ya spika)
+        const id = await send(sock, chatId, await fs.readFile(image), await fs.readFile(audio));
+        console.log('[audiosticker] imetumwa:', id);
+        await sock.sendMessage(chatId, { react: { text: '✅', key: message.key } });
     } catch (error) {
-        console.error('[vsticker]', error);
-        await reply('❌ Imeshindikana kutengeneza audio sticker.');
+        console.error('[audiosticker]', error);
+        await reply('❌ Error: ' + String(error.message).slice(-200)).catch(() => {});
     } finally {
         if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
     }
 }
 
 module.exports = audioStickerCommand;
-module.exports.name = 'vsticker';
-module.exports.aliases = ['vs', 'audiosticker'];
+module.exports.name = 'audiosticker';
+module.exports.aliases = ['as'];
 module.exports.category = 'converter';
-module.exports.desc = 'Reply video upate sticker yenye audio';
+module.exports.desc = 'Reply video/audio upate sticker na sauti';
 module.exports.description = module.exports.desc;
 module.exports.execute = audioStickerCommand;
