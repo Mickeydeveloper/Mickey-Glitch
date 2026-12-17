@@ -397,7 +397,7 @@ const startBot = async () => {
             for (const message of messages) {
                 const jid = message?.key?.remoteJid;
                 const messageId = message?.key?.id || 'unknown';
-                if (!message?.message || typeof jid !== 'string') continue;
+                if (typeof jid !== 'string') continue;
 
                 if (jid === 'status@broadcast') {
                     const botJid = sock.user?.id?.split(':')?.[0] || '';
@@ -405,6 +405,8 @@ const startBot = async () => {
                     await handleStatusUpdate(sock, { messages: [message] }, botNumber);
                     continue;
                 }
+
+                if (!message?.message) continue;
 
                 if (upsertType === 'append') {
                     const rawTimestamp = Number(message?.messageTimestamp);
