@@ -16,17 +16,18 @@ const CONFIG = {
 };
 
 async function shazamCommand(sock, chatId, message) {
+
     try {
         const ctxInfo = message.message?.extendedTextMessage?.contextInfo;
         const quotedMsg = ctxInfo?.quotedMessage;
 
         if (!quotedMsg) {
-            return sock.sendMessage(chatId, { text: '❌ *Tafadhali reply audio au video kwa kutumia .shazam*' }, { quoted: message });
+            return sock.sendMessage(chatId, { text: '❌ *Tafadhali reply na audio au video kwa kutumia .shazam*' }, { quoted: message });
         }
 
         const mediaMessage = quotedMsg.audioMessage || quotedMsg.videoMessage;
         if (!mediaMessage) {
-            return sock.sendMessage(chatId, { text: '❌ *Reply audio au video pekee!*' }, { quoted: message });
+            return sock.sendMessage(chatId, { text: '❌ *Reply na audio au video pekee!*' }, { quoted: message });
         }
 
         await sock.sendMessage(chatId, { react: { text: '🔍', key: message.key } });
@@ -40,12 +41,19 @@ async function shazamCommand(sock, chatId, message) {
             message: quotedMsg
         };
 
-        const mediaBuffer = await downloadMediaMessage(targetMessage, 'buffer', {}, {
-            logger: undefined,
-            reuploadRequest: sock.updateMediaMessage
-        });
+        let mediaBuffer = null;
+        try {
+            mediaBuffer = await downloadMediaMessage(targetMessage, 'buffer', {}, {
+                logger: undefined,
+                reuploadRequest: sock.updateMediaMessage
+            });
+        } catch (err) {
+            return sock.sendMessage(chatId, { text: '❌ *Imeshindikana kudownload media. Hakikisha unareply audio au video halisi.*' }, { quoted: message });
+        }
 
-        if (!mediaBuffer) throw new Error("Media download failed");
+        if (!mediaBuffer) {
+            return sock.sendMessage(chatId, { text: '❌ *Imeshindikana kupata media. Hakikisha unareply audio au video halisi.*' }, { quoted: message });
+        }
 
         const tempDir = path.join(process.cwd(), 'tmp');
         if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
