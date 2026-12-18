@@ -1,3 +1,5 @@
+const crypto = require('crypto');
+
 function getQuizInput(message, args) {
     const messageText = message.message?.conversation
         || message.message?.extendedTextMessage?.text
@@ -37,31 +39,64 @@ async function quizCommand(sock, chatId, message, args = []) {
         }, { quoted: message });
     }
 
-    const sender = message.key?.participant || message.key?.remoteJid;
-    const quoted = {
-        key: {
-            remoteJid: 'status@broadcast',
-            participant: sender,
-            fromMe: true
-        },
-        message: {
-            conversation: '\0'
-        }
-    };
-
     try {
-        await sock.sendQuiz(
-            chatId,
-            question,
-            options,
-            correctAnswer,
-            { contextInfo: { mentionedJid: [chatId] } },
-            quoted
+        const correctIndex = options.findIndex(
+            option => option.toLocaleLowerCase() === correctAnswer.toLocaleLowerCase()
         );
+        const quizData = {
+            __typename: 'genaiunifiedresponse',
+            response_id: crypto.randomUUID(),
+            sections: [{
+                __typename: 'genaiunifiedresponsesection',
+                view_model: {
+                    __typename: 'genaisinglelayoutviewmodel',
+                    primitive: {
+                        __typename: 'genaiquizprimitive',
+                        title: 'Quick Quiz',
+                        subject: 'Quiz',
+                        questions: [{
+                            __typename: 'genaiquizquestion',
+                            question: {
+                                __typename: 'genaistudymarkdowntext',
+                                text: question
+                            },
+                            options: options.map(option => ({
+                                __typename: 'genaistudymarkdowntext',
+                                text: option
+                            })),
+                            correct_indices: [correctIndex],
+                            explanation: {
+                                __typename: 'genaistudymarkdowntext',
+                                text: `Jibu sahihi: ${correctAnswer}`
+                            }
+                        }]
+                    }
+                }
+            }]
+        };
+
+        const messageData = {
+            botForwardedMessage: {
+                message: {
+                    richResponseMessage: {
+                        messageType: 1,
+                        unifiedResponse: {
+                            data: Buffer.from(JSON.stringify(quizData)).toString('base64')
+                        },
+                        contextInfo: {
+                            isForwarded: true,
+                            forwardOrigin: 4
+                        }
+                    }
+                }
+            }
+        };
+
+        await sock.relayMessage(chatId, messageData, {});
     } catch (error) {
         console.error('[Quiz] Failed to send quiz:', error?.stack || error);
         await sock.sendMessage(chatId, {
-            text: 'Quiz haikutumwa. Hakikisha Baileys kwenye bot ina-support `sendQuiz`.'
+            text: 'Quiz haikutumwa. Hakikisha Baileys inatumia `botForwardedMessage` na `richResponseMessage`.'
         }, { quoted: message });
     }
 }
