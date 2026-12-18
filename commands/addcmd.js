@@ -323,6 +323,70 @@ function formatPreviewPayload(payload) {
     }
 }
 
+const RUN_OUTPUT_LIMIT = 3500;
+
+function formatRunOutput(value) {
+    if (typeof value === 'string') return value;
+    if (Buffer.isBuffer(value)) return value.toString('utf8');
+    return util.inspect(value, {
+        depth: 4,
+        colors: false,
+        compact: false,
+        breakLength: 100,
+        maxArrayLength: 100,
+    });
+}
+
+function splitFormattedText(text, maxLength = RUN_OUTPUT_LIMIT) {
+    const chunks = [];
+    let current = '';
+    let openFence = null;
+
+    const pushChunk = () => {
+        if (openFence) current += `\n${openFence.marker}`;
+        if (current) chunks.push(current);
+        current = openFence ? openFence.opening : '';
+    };
+
+    for (const line of String(text ?? '').split('\n')) {
+        const closing = openFence && line.match(/^\s*(`{3,}|~{3,})\s*$/);
+        const fenceSuffix = openFence ? `\n${openFence.marker}` : '';
+        if (current && current.length + 1 + line.length + fenceSuffix.length > maxLength) {
+            pushChunk();
+        }
+
+        if (line.length > maxLength) {
+            let remaining = line;
+            while (remaining.length > maxLength) {
+                const available = Math.max(1, maxLength - current.length - (current ? 1 : 0));
+                current += `${current ? '\n' : ''}${remaining.slice(0, available)}`;
+                remaining = remaining.slice(available);
+                pushChunk();
+            }
+            current += `${current ? '\n' : ''}${remaining}`;
+        } else {
+            current += `${current ? '\n' : ''}${line}`;
+        }
+
+        const opening = !openFence && line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+        if (closing) {
+            openFence = null;
+        } else if (opening) {
+            openFence = { marker: opening[1], opening: line };
+        }
+    }
+
+    if (openFence) current += `\n${openFence.marker}`;
+    if (current || chunks.length === 0) chunks.push(current);
+    return chunks;
+}
+
+async function sendRunOutput(sock, chatId, message, text) {
+    for (const chunk of splitFormattedText(text)) {
+        await sock.sendMessage(chatId, { text: chunk }, { quoted: message });
+    }
+}
+
 function completeCodeIfTruncated(code) {
     if (!code) return code;
     let cleaned = String(code).trim();
