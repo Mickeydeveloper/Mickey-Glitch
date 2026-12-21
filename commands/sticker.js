@@ -12,7 +12,8 @@ import os from 'os'
 import path from 'path'
 import {
   proto,
-  downloadContentFromMessage
+  downloadContentFromMessage,
+  downloadMediaMessage
 } from '@whiskeysockets/baileys'
 import store from '../lib/lightweight_store.js'
 import exif from '../lib/exif.js'
@@ -1596,7 +1597,17 @@ const handler = async (m, {
     }
   }
 
-  return conn.sendSticker(m.chat, media, m, exif)
+  if (typeof conn.sendSticker === 'function')
+    return conn.sendSticker(m.chat, media, m, exif)
+
+  const mediaInfo = audioStickerMediaInfo(q)
+  const stickerBuffer = await buildStickerBuffer(media, mediaInfo, {
+    mode: stickerMode,
+    packName: exif?.packName || '',
+    publisher: exif?.packPublish || ''
+  })
+
+  return conn.sendMessage(m.chat, { sticker: stickerBuffer }, { quoted: m })
 }
 
 handler.before = audioStickerBefore
@@ -1605,4 +1616,93 @@ handler.tags = ['sticker']
 handler.command = /^(s(tic?ker)?(gif)?|spack|audiosticker|stickeraudio|stikeraudio|stikaudio)$/i
 handler.register = true
 
-export default handler
+function createMessageNode(sock, chatId, rawMessage, key, content) {
+  const mediaEntry = Object.entries(content || {}).find(([name, value]) =>
+    /^(image|video|sticker|audio|document)Message$/.test(name) && value
+  )
+  const mediaType = mediaEntry?.[0] || ''
+  const media = mediaEntry?.[1] || null
+
+  return {
+    ...rawMessage,
+    key,
+    chat: key?.remoteJid || chatId,
+    id: key?.id || '',
+    sender: key?.participant || key?.remoteJid || '',
+    fromMe: Boolean(key?.fromMe),
+    message: content || {},
+    msg: media,
+    mtype: mediaType,
+    type: mediaType,
+    mimetype: media?.mimetype || '',
+    seconds: Number(media?.seconds) || 0,
+    download: async () => {
+      if (!media) return Buffer.alloc(0)
+      return downloadMediaMessage(
+        { key, message: content },
+        'buffer',
+        {},
+        { logger: undefined, reuploadRequest: sock.updateMediaMessage }
+      )
+    }
+  }
+}
+
+async function dispatchStickerCommand(sock, chatId, rawMessage) {
+  const content = rawMessage?.message || {}
+  const text = content.conversation
+    || content.extendedTextMessage?.text
+    || content.imageMessage?.caption
+    || content.videoMessage?.caption
+    || ''
+  const commandMatch = text.match(/^[.!/](\S+)(?:\s+|$)/)
+  const command = (commandMatch?.[1] || 'sticker').toLowerCase()
+  const commandText = commandMatch ? text.slice(commandMatch[0].length).trim() : ''
+  const contextInfo = content.extendedTextMessage?.contextInfo
+    || content.imageMessage?.contextInfo
+    || content.videoMessage?.contextInfo
+    || {}
+
+  const messageNode = createMessageNode(sock, chatId, rawMessage, rawMessage.key, content)
+  const quotedContent = contextInfo.quotedMessage
+
+  if (quotedContent) {
+    const quotedKey = {
+      remoteJid: chatId,
+      id: contextInfo.stanzaId,
+      participant: contextInfo.participant,
+      fromMe: false
+    }
+    messageNode.quoted = createMessageNode(sock, chatId, {}, quotedKey, quotedContent)
+  }
+
+  messageNode.pushName = rawMessage.pushName || ''
+  messageNode.text = commandText
+  messageNode.body = text
+  messageNode.reply = replyText => sock.sendMessage(
+    chatId,
+    { text: String(replyText ?? '') },
+    { quoted: rawMessage }
+  )
+  return handler(messageNode, {
+    conn: sock,
+    command,
+    text: commandText,
+    usedPrefix: commandMatch?.[0]?.[0] || '.'
+  })
+}
+
+async function stickerCommand(...args) {
+  if (typeof args[1] === 'string') {
+    return dispatchStickerCommand(args[0], args[1], args[2])
+  }
+  return handler(args[0], args[1] || {})
+}
+
+stickerCommand.before = handler.before
+stickerCommand.help = handler.help
+stickerCommand.tags = handler.tags
+stickerCommand.command = handler.command
+stickerCommand.register = handler.register
+
+export default stickerCommand
