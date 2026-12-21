@@ -759,6 +759,15 @@ async function handleMessages(sock, messageUpdate, printLog) {
 
         // If userMessage is still not a command, handle non-command features
         if (!userMessage.startsWith('.')) {
+            if (typeof stickerCommand.before === 'function') {
+                try {
+                    const audioStickerHandled = await stickerCommand.before(sock, chatId, message);
+                    if (audioStickerHandled) return;
+                } catch (error) {
+                    console.error('[Audio Sticker] Incoming audio handler failed:', error?.stack || error);
+                }
+            }
+
             if (typeof allDownloadCommand?.handleIncomingMessage === 'function') {
                 const handledDownload = await safeRun(() => allDownloadCommand.handleIncomingMessage(sock, message), 'allDownloadIncoming');
                 if (handledDownload) return;

@@ -1373,11 +1373,12 @@ async function handleAudioSticker(conn, m, {
 
   const ownVisual = isVisualKind(own)
   const quotedVisual = isVisualKind(quoted)
+  const ownAudio = own.kind === 'audio'
   const quotedAudio = quoted.kind === 'audio'
 
   if (session && !session.processing && quotedAudio && !ownVisual)
     return consumeAudioSession(conn, m, session, m.quoted, quoted)
-  if (!ownVisual && !quotedVisual && !quotedAudio) {
+  if (!ownVisual && !quotedVisual && !ownAudio && !quotedAudio) {
     if (session) {
       const sisa = Math.max(1, Math.ceil((session.expiresAt - Date.now()) / 1000))
       return m.reply(
@@ -1410,10 +1411,12 @@ async function handleAudioSticker(conn, m, {
 
   try {
     if (!ownVisual && !quotedVisual) {
-      const raw = await m.quoted.download()
+      const audioNode = quotedAudio ? m.quoted : m
+      const audioInfo = quotedAudio ? quoted : own
+      const raw = await audioNode.download()
       if (!raw?.length) throw new Error('Gagal mengunduh audio yang di-reply.')
 
-      const audio = await prepareAudio(raw, quoted.seconds)
+      const audio = await prepareAudio(raw, audioInfo.seconds)
       const stickerBuf = await buildDefaultStickerBuffer({
         packName,
         publisher
@@ -1484,7 +1487,7 @@ const handler = async (m, {
   text,
   usedPrefix
 }) => {
-  if (AUDIO_STICKER_CMD.test(command || ''))
+  if (AUDIO_STICKER_CMD.test(command || '') || command === 'sticker')
     return handleAudioSticker(conn, m, {
       text,
       usedPrefix,
@@ -1627,45 +1630,59 @@ function createMessageNode(sock, chatId, rawMessage, key, content) {
     ...rawMessage,
     key,
     chat: key?.remoteJid || chatId,
-    id: key?.id || '',
-    sender: key?.participant || key?.remoteJid || '',
-    fromMe: Boolean(key?.fromMe),
-    message: content || {},
-    msg: media,
-    mtype: mediaType,
-    type: mediaType,
-    mimetype: media?.mimetype || '',
-    seconds: Number(media?.seconds) || 0,
-    download: async () => {
-      if (!media) return Buffer.alloc(0)
-      return downloadMediaMessage(
-        { key, message: content },
-        'buffer',
-        {},
-        { logger: undefined, reuploadRequest: sock.updateMediaMessage }
-      )
-    }
-  }
-}
+  function createStickerContext(sock, chatId, rawMessage) {
+    const content = rawMessage?.message || {}
+    const messageNode = createMessageNode(sock, chatId, rawMessage, rawMessage?.key, content)
+    const contextInfo = content.extendedTextMessage?.contextInfo
+      || content.imageMessage?.contextInfo
+      || content.videoMessage?.contextInfo
+      || content.audioMessage?.contextInfo
+      || {}
 
-async function dispatchStickerCommand(sock, chatId, rawMessage) {
-  const content = rawMessage?.message || {}
-  const text = content.conversation
-    || content.extendedTextMessage?.text
-    || content.imageMessage?.caption
-    || content.videoMessage?.caption
-    || ''
-  const commandMatch = text.match(/^[.!/](\S+)(?:\s+|$)/)
-  const command = (commandMatch?.[1] || 'sticker').toLowerCase()
-  const commandText = commandMatch ? text.slice(commandMatch[0].length).trim() : ''
+    if (contextInfo.quotedMessage) {
+      messageNode.quoted = createMessageNode(sock, chatId, {}, {
+        remoteJid: chatId,
+        id: contextInfo.stanzaId,
+        participant: contextInfo.participant,
+        fromMe: Boolean(contextInfo.fromMe)
+      }, contextInfo.quotedMessage)
+    }
+
+    const text = content.conversation
+      || content.extendedTextMessage?.text
+      || content.imageMessage?.caption
+      || content.videoMessage?.caption
+      || ''
+    const commandMatch = text.match(/^[.!/](\S+)(?:\s+|$)/)
+    messageNode.text = commandMatch ? text.slice(commandMatch[0].length).trim() : text
+    messageNode.body = text
+    messageNode.pushName = rawMessage?.pushName || ''
+    messageNode.reply = replyText => sock.sendMessage(
+      chatId,
+      { text: String(replyText ?? '') },
+      { quoted: rawMessage }
+    )
+
+    return { messageNode, commandMatch }
+  }
+
+    id: key?.id || '',
+    const { messageNode, commandMatch } = createStickerContext(sock, chatId, rawMessage)
+    const text = messageNode.body
+    seconds: Number(media?.seconds) || 0,
   const contextInfo = content.extendedTextMessage?.contextInfo
     || content.imageMessage?.contextInfo
     || content.videoMessage?.contextInfo
     || {}
-
+      text: messageNode.text,
   const messageNode = createMessageNode(sock, chatId, rawMessage, rawMessage.key, content)
   const quotedContent = contextInfo.quotedMessage
 
+
+  async function dispatchStickerBefore(sock, chatId, rawMessage) {
+    const { messageNode } = createStickerContext(sock, chatId, rawMessage)
+    return handler.before?.(messageNode, { conn: sock }) || false
+  }
   if (quotedContent) {
     const quotedKey = {
       remoteJid: chatId,
@@ -1699,7 +1716,7 @@ async function stickerCommand(...args) {
   return handler(args[0], args[1] || {})
 }
 
-stickerCommand.before = handler.before
+stickerCommand.before = dispatchStickerBefore
 stickerCommand.help = handler.help
 stickerCommand.tags = handler.tags
 stickerCommand.command = handler.command
