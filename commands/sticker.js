@@ -1630,83 +1630,78 @@ function createMessageNode(sock, chatId, rawMessage, key, content) {
     ...rawMessage,
     key,
     chat: key?.remoteJid || chatId,
-  function createStickerContext(sock, chatId, rawMessage) {
-    const content = rawMessage?.message || {}
-    const messageNode = createMessageNode(sock, chatId, rawMessage, rawMessage?.key, content)
-    const contextInfo = content.extendedTextMessage?.contextInfo
-      || content.imageMessage?.contextInfo
-      || content.videoMessage?.contextInfo
-      || content.audioMessage?.contextInfo
-      || {}
-
-    if (contextInfo.quotedMessage) {
-      messageNode.quoted = createMessageNode(sock, chatId, {}, {
-        remoteJid: chatId,
-        id: contextInfo.stanzaId,
-        participant: contextInfo.participant,
-        fromMe: Boolean(contextInfo.fromMe)
-      }, contextInfo.quotedMessage)
-    }
-
-    const text = content.conversation
-      || content.extendedTextMessage?.text
-      || content.imageMessage?.caption
-      || content.videoMessage?.caption
-      || ''
-    const commandMatch = text.match(/^[.!/](\S+)(?:\s+|$)/)
-    messageNode.text = commandMatch ? text.slice(commandMatch[0].length).trim() : text
-    messageNode.body = text
-    messageNode.pushName = rawMessage?.pushName || ''
-    messageNode.reply = replyText => sock.sendMessage(
-      chatId,
-      { text: String(replyText ?? '') },
-      { quoted: rawMessage }
-    )
-
-    return { messageNode, commandMatch }
-  }
-
     id: key?.id || '',
-    const { messageNode, commandMatch } = createStickerContext(sock, chatId, rawMessage)
-    const text = messageNode.body
+    sender: key?.participant || key?.remoteJid || '',
+    fromMe: Boolean(key?.fromMe),
+    message: content || {},
+    msg: media,
+    mtype: mediaType,
+    type: mediaType,
+    mimetype: media?.mimetype || '',
     seconds: Number(media?.seconds) || 0,
+    download: async () => {
+      if (!media) return Buffer.alloc(0)
+      return downloadMediaMessage(
+        { key, message: content },
+        'buffer',
+        {},
+        { logger: undefined, reuploadRequest: sock.updateMediaMessage }
+      )
+    }
+  }
+}
+
+function createStickerContext(sock, chatId, rawMessage) {
+  const content = rawMessage?.message || {}
+  const messageNode = createMessageNode(sock, chatId, rawMessage, rawMessage?.key, content)
   const contextInfo = content.extendedTextMessage?.contextInfo
     || content.imageMessage?.contextInfo
     || content.videoMessage?.contextInfo
+    || content.audioMessage?.contextInfo
     || {}
-      text: messageNode.text,
-  const messageNode = createMessageNode(sock, chatId, rawMessage, rawMessage.key, content)
-  const quotedContent = contextInfo.quotedMessage
 
-
-  async function dispatchStickerBefore(sock, chatId, rawMessage) {
-    const { messageNode } = createStickerContext(sock, chatId, rawMessage)
-    return handler.before?.(messageNode, { conn: sock }) || false
-  }
-  if (quotedContent) {
-    const quotedKey = {
+  if (contextInfo.quotedMessage) {
+    messageNode.quoted = createMessageNode(sock, chatId, {}, {
       remoteJid: chatId,
       id: contextInfo.stanzaId,
       participant: contextInfo.participant,
-      fromMe: false
-    }
-    messageNode.quoted = createMessageNode(sock, chatId, {}, quotedKey, quotedContent)
+      fromMe: Boolean(contextInfo.fromMe)
+    }, contextInfo.quotedMessage)
   }
 
-  messageNode.pushName = rawMessage.pushName || ''
-  messageNode.text = commandText
+  const text = content.conversation
+    || content.extendedTextMessage?.text
+    || content.imageMessage?.caption
+    || content.videoMessage?.caption
+    || ''
+  const commandMatch = text.match(/^[.!/](\S+)(?:\s+|$)/)
+  messageNode.text = commandMatch ? text.slice(commandMatch[0].length).trim() : text
   messageNode.body = text
+  messageNode.pushName = rawMessage?.pushName || ''
   messageNode.reply = replyText => sock.sendMessage(
     chatId,
     { text: String(replyText ?? '') },
     { quoted: rawMessage }
   )
+
+  return { messageNode, commandMatch }
+}
+
+async function dispatchStickerCommand(sock, chatId, rawMessage) {
+  const { messageNode, commandMatch } = createStickerContext(sock, chatId, rawMessage)
+  const command = (commandMatch?.[1] || 'sticker').toLowerCase()
+
   return handler(messageNode, {
     conn: sock,
     command,
-    text: commandText,
+    text: messageNode.text,
     usedPrefix: commandMatch?.[0]?.[0] || '.'
   })
+}
+
+async function dispatchStickerBefore(sock, chatId, rawMessage) {
+  const { messageNode } = createStickerContext(sock, chatId, rawMessage)
+  return handler.before?.(messageNode, { conn: sock }) || false
 }
 
 async function stickerCommand(...args) {
