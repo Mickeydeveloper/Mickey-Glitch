@@ -3,7 +3,7 @@ import https from 'https'
 import {
   spawn
 } from 'child_process'
-import JSZip from 'jszip'
+import AdmZip from 'adm-zip'
 import ffmpeg from 'fluent-ffmpeg'
 import {
   promises as fsp
@@ -13,11 +13,26 @@ import path from 'path'
 import {
   proto,
   downloadContentFromMessage
-} from 'baileys'
-import store from '../../lib/store/store.js'
-import {
-  writeExif
-} from '../../lib/core/exif.js'
+} from '@whiskeysockets/baileys'
+import store from '../lib/lightweight_store.js'
+import exif from '../lib/exif.js'
+
+const { writeExif: writeExifToFile } = exif
+
+async function writeExif(media, metadata = {}) {
+  const packname = metadata.packName || metadata.packname || ''
+  const author = metadata.packPublish || metadata.author || ''
+  if (!packname && !author) return Buffer.from(media.data)
+
+  const outputPath = await writeExifToFile(media, { packname, author })
+  if (!outputPath) return Buffer.from(media.data)
+
+  try {
+    return await fsp.readFile(outputPath)
+  } finally {
+    await fsp.unlink(outputPath).catch(() => {})
+  }
+}
 
 const MAX_STICKER_BYTES = 1024 * 1024
 const STICKER_VIDEO_MAX_SECONDS = 10
@@ -261,7 +276,7 @@ async function uploadToServer(conn, buffer, {
 
 async function sendCustomStickerPack(conn, m, pack, packName = '𝐋𝐘𝐍𝐍𝐀 𝐀𝐈',
   packDescription = 'Stiker pack ini di buat menggunakan lynna MD', publisher) {
-  const zip = new JSZip()
+  const zip = new AdmZip()
   const stickersMetadata = []
   const hydrated = pack.map(item => ({
     ...item,
@@ -271,7 +286,7 @@ async function sendCustomStickerPack(conn, m, pack, packName = '𝐋𝐘𝐍𝐍
   for (const item of hydrated) {
     const fileName = `${toB64Url(sha256(item.buffer))}.${item.ext}`
 
-    zip.file(fileName, item.buffer)
+    zip.addFile(fileName, item.buffer)
 
     stickersMetadata.push({
       fileName,
@@ -290,12 +305,9 @@ async function sendCustomStickerPack(conn, m, pack, packName = '𝐋𝐘𝐍𝐍
     await makeTrayWebp(traySource) :
     await makeBlankTrayWebp()
 
-  zip.file(trayIconFileName, trayBuffer)
+  zip.addFile(trayIconFileName, trayBuffer)
 
-  const archive = await zip.generateAsync({
-    type: 'nodebuffer',
-    compression: 'STORE'
-  })
+  const archive = zip.toBuffer()
 
   const packUpload = await uploadToServer(conn, archive, {
     hkdf: 'WhatsApp Sticker Pack Keys',
@@ -372,31 +384,8 @@ function unwrapAssociatedChild(msg) {
 }
 
 function resolveAlbumParentId(storeRef, chat, quotedId) {
-  const row = storeRef.db.prepare(`
-        SELECT data
-        FROM messages
-        WHERE id = ?
-        AND chat = ?
-        LIMIT 1
-    `).get(quotedId, chat)
-
-  if (!row) return quotedId
-
-  let decoded
-  try {
-    decoded = proto.WebMessageInfo.decode(row.data).toJSON()
-  } catch {
-    return quotedId
-  }
-
-  let normalized
-  try {
-    normalized = normalizeMessage(decoded)
-  } catch {
-    return quotedId
-  }
-
-  const assoc = normalized?.message?.messageContextInfo?.messageAssociation
+  const quoted = storeRef.messages?.[chat]?.find(msg => msg?.key?.id === quotedId)
+  const assoc = quoted?.message?.messageContextInfo?.messageAssociation
   const parentId = assoc?.parentMessageKey?.id
 
   return parentId || quotedId
@@ -404,57 +393,14 @@ function resolveAlbumParentId(storeRef, chat, quotedId) {
 
 function findAlbumChildren(storeRef, chat, quotedId, radius = 50) {
   const parentId = resolveAlbumParentId(storeRef, chat, quotedId)
-
-  const base = storeRef.db.prepare(`
-        SELECT timestamp
-        FROM messages
-        WHERE id = ?
-        AND chat = ?
-        LIMIT 1
-    `).get(parentId, chat)
-
-  let anchorTimestamp = base?.timestamp
-  if (!anchorTimestamp) {
-    const quotedRow = storeRef.db.prepare(`
-            SELECT timestamp FROM messages WHERE id = ? AND chat = ? LIMIT 1
-        `).get(quotedId, chat)
-    anchorTimestamp = quotedRow?.timestamp
-  }
-  if (!anchorTimestamp) return []
-
-  const older = storeRef.db.prepare(`
-        SELECT id, data
-        FROM messages
-        WHERE chat = ?
-        AND timestamp <= ?
-        ORDER BY timestamp DESC
-        LIMIT ?
-    `).all(chat, anchorTimestamp, radius)
-
-  const newer = storeRef.db.prepare(`
-        SELECT id, data
-        FROM messages
-        WHERE chat = ?
-        AND timestamp > ?
-        ORDER BY timestamp ASC
-        LIMIT ?
-    `).all(chat, anchorTimestamp, radius)
-
+  const messages = storeRef.messages?.[chat] || []
   const children = []
 
-  for (const row of [...older, ...newer]) {
-    if (row.id === parentId) continue
-
-    let decoded
-    try {
-      decoded = proto.WebMessageInfo.decode(row.data).toJSON()
-    } catch {
-      continue
-    }
-
+  for (const message of messages.slice(-radius * 2)) {
+    if (message?.key?.id === parentId) continue
     let normalized
     try {
-      normalized = normalizeMessage(decoded)
+      normalized = normalizeMessage(message)
     } catch {
       continue
     }
