@@ -62,7 +62,10 @@ function normalizeStatusKey(fullMessage) {
     if (!key?.id || key.remoteJid !== 'status@broadcast') return null;
 
     const participant = key.participant
+        || key.participantAlt
         || fullMessage?.participant
+        || fullMessage?.participantAlt
+        || fullMessage?.key?.participantAlt
         || fullMessage?.message?.protocolMessage?.key?.participant
         || fullMessage?.message?.extendedTextMessage?.contextInfo?.participant
         || fullMessage?.message?.imageMessage?.contextInfo?.participant
@@ -95,6 +98,9 @@ async function autoView(sock, statusKey) {
     if (!statusKey?.id) return false;
 
     try {
+        if (typeof sock.readMessages !== 'function') {
+            throw new Error('sock.readMessages is unavailable');
+        }
         await retryAction(() => sock.readMessages([statusKey]));
         console.log(`[AutoStatus] Viewed ${statusKey.id.slice(-8)} ${statusKey.participant || ''}`);
         return true;

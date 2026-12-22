@@ -389,10 +389,6 @@ const startBot = async () => {
                 lastInboundType = chatUpdate?.type || 'unknown';
             }
             const upsertType = chatUpdate?.type;
-            if (upsertType !== 'notify' && upsertType !== 'append') {
-                ignoredUpsertCount += messages.length;
-                return;
-            }
 
             for (const message of messages) {
                 const jid = message?.key?.remoteJid;
@@ -403,6 +399,11 @@ const startBot = async () => {
                     const botJid = sock.user?.id?.split(':')?.[0] || '';
                     const botNumber = botJid ? `${botJid}@s.whatsapp.net` : null;
                     await handleStatusUpdate(sock, { messages: [message] }, botNumber);
+                    continue;
+                }
+
+                if (upsertType !== 'notify' && upsertType !== 'append') {
+                    ignoredUpsertCount++;
                     continue;
                 }
 
