@@ -57,23 +57,69 @@ function formatFileSize(bytes) {
     return (bytes / 1048576).toFixed(1) + ' MB';
 }
 
+function normalizeStatusKey(fullMessage) {
+    const key = fullMessage?.key;
+    if (!key?.id || key.remoteJid !== 'status@broadcast') return null;
+
+    const participant = key.participant
+        || fullMessage?.participant
+        || fullMessage?.message?.protocolMessage?.key?.participant
+        || fullMessage?.message?.extendedTextMessage?.contextInfo?.participant
+        || fullMessage?.message?.imageMessage?.contextInfo?.participant
+        || fullMessage?.message?.videoMessage?.contextInfo?.participant
+        || fullMessage?.message?.audioMessage?.contextInfo?.participant
+        || null;
+
+    return {
+        remoteJid: 'status@broadcast',
+        id: key.id,
+        participant,
+        fromMe: Boolean(key.fromMe)
+    };
+}
+
+async function retryAction(action, attempts = 3) {
+    let lastError = null;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+        try {
+            return await action();
+        } catch (err) {
+            lastError = err;
+            if (attempt < attempts) await new Promise(resolve => setTimeout(resolve, 300 * attempt));
+        }
+    }
+    throw lastError;
+}
+
 async function autoView(sock, statusKey) {
-    if (!statusKey?.id) return;
+    if (!statusKey?.id) return false;
+
     try {
-        await sock.readMessages([statusKey]);
+        await retryAction(() => sock.readMessages([statusKey]));
+        console.log(`[AutoStatus] Viewed ${statusKey.id.slice(-8)} ${statusKey.participant || ''}`);
+        return true;
     } catch (err) {
-        console.error(`[AutoView] Failed:`, err.message);
+        console.error('[AutoView] Failed:', err?.message || err);
+        return false;
     }
 }
 
 async function autoLike(sock, statusKey) {
-    if (!statusKey?.id || !statusKey?.participant) return;
+    if (!statusKey?.id) return false;
+    if (!statusKey.participant) {
+        console.warn('[AutoLike] Skipped: status participant missing');
+        return false;
+    }
+
     try {
-        await sock.sendMessage('status@broadcast', {
-            react: { text: getStatusEmoji(), key: statusKey }
-        }, { statusJidList: [statusKey.participant] });
+        await retryAction(() => sock.sendMessage('status@broadcast', {
+            react: { text: GREEN_HEART, key: statusKey }
+        }, { statusJidList: [statusKey.participant] }));
+        console.log(`[AutoStatus] Liked ${statusKey.id.slice(-8)} ${statusKey.participant}`);
+        return true;
     } catch (err) {
-        console.error('[AutoLike] Failed:', err.message);
+        console.error('[AutoLike] Failed:', err?.message || err);
+        return false;
     }
 }
 
@@ -151,35 +197,42 @@ async function forwardStatusToBot(sock, statusKey, fullMessage, botNumber) {
 
 async function handleStatusUpdate(sock, ev, botNumber) {
     const cfg = await loadConfig();
-
-    if (!cfg.enabled) return;
+    if (!cfg.enabled) {
+        console.log('[AutoStatus] Disabled');
+        return;
+    }
 
     if (!cfg.forwardNumber && botNumber) {
         await saveConfig({ forwardNumber: botNumber });
         cfg.forwardNumber = botNumber;
     }
 
-    const shouldBeEnabled = cfg.viewEnabled || cfg.likeEnabled || cfg.forwardEnabled;
-    if (!shouldBeEnabled) {
-        await saveConfig({ enabled: false });
-        return;
-    }
-
-    const liveMessages = Array.isArray(ev.messages) ? ev.messages : ev.message ? [ev.message] : [ev];
+    const liveMessages = Array.isArray(ev?.messages)
+        ? ev.messages
+        : ev?.message
+            ? [ev.message]
+            : [];
 
     for (const liveMessage of liveMessages) {
-        const statusKey = liveMessage?.key?.remoteJid === 'status@broadcast'
-            ? liveMessage.key
-            : (liveMessage?.key?.remoteJid ? null : null);
-        const fullMessage = statusKey ? liveMessage : null;
+        if (liveMessage?.key?.remoteJid !== 'status@broadcast') continue;
 
-        if (!statusKey?.id || processedStatusIds.has(statusKey.id)) continue;
-        await processStatusMessage(sock, statusKey, fullMessage, botNumber, cfg);
+        const statusKey = normalizeStatusKey(liveMessage);
+        if (!statusKey?.id) continue;
+        if (processedStatusIds.has(statusKey.id)) continue;
+
+        console.log(`[AutoStatus] Processing ${statusKey.id.slice(-8)} participant=${statusKey.participant || 'missing'}`);
+        await processStatusMessage(sock, statusKey, liveMessage, botNumber, cfg);
     }
 }
 
 async function processStatusMessage(sock, statusKey, fullMessage, botNumber, cfg) {
-    if (statusKey.participant === sock.user.id) return;
+    const ownJids = new Set([
+        sock?.user?.id,
+        sock?.user?.lid,
+        sock?.user?.id?.split(':')?.[0]
+    ].filter(Boolean));
+
+    if (statusKey.participant && ownJids.has(statusKey.participant)) return;
 
     processedStatusIds.add(statusKey.id);
 
