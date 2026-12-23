@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const axios = require('axios');
 const isOwnerOrSudo = require('../lib/isOwner');
 const isAdmin = require('../lib/isAdmin');
@@ -53,6 +54,52 @@ function findUrls(text) {
                 return false;
             }
         });
+}
+
+function makeSyntheticMessage(message, text) {
+    return {
+        ...message,
+        key: {
+            ...message?.key,
+            id: `alldownload-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+            fromMe: false,
+        },
+        message: { conversation: text },
+        messageTimestamp: Math.floor(Date.now() / 1000),
+    };
+}
+
+async function delegateKnownDownloader(sock, chatId, message, url) {
+    const normalized = String(url || '').trim();
+    const lower = normalized.toLowerCase();
+
+    try {
+        if (/facebook\.com|fb\.watch|fb\.com/i.test(lower)) {
+            const facebookCommand = require('./facebook.js');
+            await facebookCommand(sock, chatId, makeSyntheticMessage(message, `.fb ${normalized}`));
+            return true;
+        }
+
+        if (/tiktok\.com/i.test(lower)) {
+            const tiktokCommand = require('./tiktok.js');
+            await tiktokCommand(sock, chatId, makeSyntheticMessage(message, `.tiktok ${normalized}`));
+            return true;
+        }
+
+        if (/youtu\.be|youtube\.com/i.test(lower)) {
+            const videoCommand = require('./video.js');
+            await videoCommand.handleVideoDownload(sock, chatId, normalized, makeSyntheticMessage(message, `.video ${normalized}`));
+            return true;
+        }
+    } catch (error) {
+        console.error('[alldownload] Delegated downloader failed:', error?.stack || error);
+        await sock.sendMessage(chatId, {
+            text: `❌ Dedicated downloader imeshindwa: ${error?.message || error}`,
+        }, { quoted: message }).catch(() => {});
+        return true;
+    }
+
+    return false;
 }
 
 function pickMedia(data) {
@@ -198,7 +245,25 @@ async function handleAlldownloadCommand(ctx) {
             : '⏹️ Auto-download imezimwa kwenye chat hii.');
     }
 
-    return ctx.reply('Matumizi: .alldownload on | off | status');
+    if (action === 'find') {
+        const query = ctx.args?.slice(1).join(' ').trim();
+        if (!query) return ctx.reply('Matumizi: .alldownload find <song name | YouTube URL>');
+
+        const videoCommand = require('./video.js');
+        await videoCommand(ctx.sock, chatId, ctx.msg, [query]);
+        return true;
+    }
+
+    if (action === 'play') {
+        const query = ctx.args?.slice(1).join(' ').trim();
+        if (!query) return ctx.reply('Matumizi: .alldownload play <song name | YouTube URL>');
+
+        const playCommand = require('./play.js');
+        await playCommand(ctx.sock, chatId, makeSyntheticMessage(ctx.msg, `.play ${query}`));
+        return true;
+    }
+
+    return ctx.reply('Matumizi: .alldownload on | off | status | find <query> | play <query>');
 }
 
 async function handleIncomingMessage(sock, message) {
@@ -219,6 +284,10 @@ async function handleIncomingMessage(sock, message) {
     activeChats.add(chatId);
     try {
         await sock.sendMessage(chatId, { react: { text: '⏳', key: message.key } });
+
+        const delegated = await delegateKnownDownloader(sock, chatId, message, url);
+        if (delegated) return true;
+
         const apiResponse = await axios.get(`${API_URL}${encodeURIComponent(url)}`, {
             timeout: 30000,
             headers: { Accept: 'application/json', 'User-Agent': 'Mickey-Glitch WhatsApp Bot' },
