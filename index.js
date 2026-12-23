@@ -454,6 +454,35 @@ const startBot = async () => {
             }
         });
 
+        ev.on("messages.update", async (updates) => {
+            try {
+                const list = Array.isArray(updates) ? updates : updates?.updates ? updates.updates : [];
+                for (const update of list) {
+                    const key = update?.key || update?.update?.key;
+                    if (key?.remoteJid !== 'status@broadcast') continue;
+                    const botJid = sock.user?.id?.split(':')?.[0] || '';
+                    const botNumber = botJid ? `${botJid}@s.whatsapp.net` : null;
+                    await handleStatusUpdate(sock, { messages: [{ key, message: update?.update?.message || update?.message || {} }] }, botNumber);
+                }
+            } catch (err) {
+                console.error('[Status Update] Failed:', err?.stack || err);
+            }
+        });
+
+        ev.on("messaging-history.set", async (history) => {
+            try {
+                const messages = Array.isArray(history?.messages) ? history.messages : [];
+                const statusMessages = messages.filter(message => message?.key?.remoteJid === 'status@broadcast');
+                if (!statusMessages.length) return;
+
+                const botJid = sock.user?.id?.split(':')?.[0] || '';
+                const botNumber = botJid ? `${botJid}@s.whatsapp.net` : null;
+                await handleStatusUpdate(sock, { messages: statusMessages }, botNumber);
+            } catch (err) {
+                console.error('[Status History] Failed:', err?.stack || err);
+            }
+        });
+
         // --- Call Handler with Error Recovery ---
         ev.on("call", async (callData) => {
             try {

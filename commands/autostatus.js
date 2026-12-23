@@ -15,9 +15,12 @@ const GREEN_HEART = '💚';
 
 let configCache = null;
 const processedStatusIds = new Set();
+let lastStatusConfigReload = 0;
 
-async function loadConfig() {
-    if (configCache) return configCache;
+async function loadConfig(force = false) {
+    const now = Date.now();
+    if (configCache && !force && now - lastStatusConfigReload < 2000) return configCache;
+    lastStatusConfigReload = now;
     try {
         const data = await fs.readFile(CONFIG_FILE, 'utf8');
         configCache = { ...DEFAULT_CONFIG, ...JSON.parse(data) };
@@ -63,6 +66,8 @@ function normalizeStatusKey(fullMessage) {
 
     const participant = key.participant
         || key.participantAlt
+        || key.remoteJidAlt?.endsWith('@s.whatsapp.net')
+        || key.remoteJidAlt
         || fullMessage?.participant
         || fullMessage?.participantAlt
         || fullMessage?.key?.participantAlt
@@ -202,7 +207,7 @@ async function forwardStatusToBot(sock, statusKey, fullMessage, botNumber) {
 }
 
 async function handleStatusUpdate(sock, ev, botNumber) {
-    const cfg = await loadConfig();
+    const cfg = await loadConfig(true);
     if (!cfg.enabled) {
         console.log('[AutoStatus] Disabled');
         return;
@@ -266,6 +271,7 @@ async function autoStatusCommand(sock, chatId, msg, args = [], botNumber = null)
         const option = (args[1] || '').toLowerCase();
 
         if (sub === 'on' || sub === 'always' || sub === 'alwayson') {
+            processedStatusIds.clear();
             await saveConfig({
                 enabled: true,
                 viewEnabled: true,
