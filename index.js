@@ -520,6 +520,17 @@ const startBot = async () => {
 
             if (connection === "open") {
                 isWhatsAppRunning = true;
+
+                try {
+                    if (typeof handleStatusUpdate === 'function') {
+                        const autostatusModule = require('./commands/autostatus');
+                        if (typeof autostatusModule.probeAutoStatus === 'function') {
+                            await autostatusModule.probeAutoStatus(sock);
+                        }
+                    }
+                } catch (err) {
+                    console.warn('[AutoStatus] Probe failed:', err?.message || err);
+                }
                 reconnectAttempts = 0;
                 isPairing = false;
                 pairingAttempts = 0;

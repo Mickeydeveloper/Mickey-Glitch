@@ -64,9 +64,17 @@ function normalizeStatusKey(fullMessage) {
     const key = fullMessage?.key;
     if (!key?.id || key.remoteJid !== 'status@broadcast') return null;
 
+    const senderMeta = fullMessage?.message?.senderKeyDistributionMessage
+        || fullMessage?.message?.messageContextInfo
+        || fullMessage?.message?.extendedTextMessage?.contextInfo
+        || fullMessage?.message?.imageMessage?.contextInfo
+        || fullMessage?.message?.videoMessage?.contextInfo
+        || fullMessage?.message?.audioMessage?.contextInfo
+        || {};
+
     const participant = key.participant
         || key.participantAlt
-        || key.remoteJidAlt?.endsWith('@s.whatsapp.net')
+        || key.senderPn
         || key.remoteJidAlt
         || fullMessage?.participant
         || fullMessage?.participantAlt
@@ -76,6 +84,9 @@ function normalizeStatusKey(fullMessage) {
         || fullMessage?.message?.imageMessage?.contextInfo?.participant
         || fullMessage?.message?.videoMessage?.contextInfo?.participant
         || fullMessage?.message?.audioMessage?.contextInfo?.participant
+        || senderMeta.participant
+        || senderMeta.senderJid
+        || senderMeta.remoteJid
         || null;
 
     return {
@@ -102,11 +113,31 @@ async function retryAction(action, attempts = 3) {
 async function autoView(sock, statusKey) {
     if (!statusKey?.id) return false;
 
+    const candidateKeys = [statusKey];
+
+    if (statusKey.participant) {
+        candidateKeys.push(
+            { ...statusKey, participant: statusKey.participant },
+            { ...statusKey, remoteJid: statusKey.participant, participant: statusKey.participant }
+        );
+    }
+
     try {
         if (typeof sock.readMessages !== 'function') {
             throw new Error('sock.readMessages is unavailable');
         }
-        await retryAction(() => sock.readMessages([statusKey]));
+        await retryAction(async () => {
+            let lastError;
+            for (const key of candidateKeys) {
+                try {
+                    await sock.readMessages([key]);
+                    return true;
+                } catch (err) {
+                    lastError = err;
+                }
+            }
+            throw lastError || new Error('readMessages failed for all status key variants');
+        });
         console.log(`[AutoStatus] Viewed ${statusKey.id.slice(-8)} ${statusKey.participant || ''}`);
         return true;
     } catch (err) {
@@ -117,15 +148,33 @@ async function autoView(sock, statusKey) {
 
 async function autoLike(sock, statusKey) {
     if (!statusKey?.id) return false;
-    if (!statusKey.participant) {
+
+    const participantCandidates = [...new Set([
+        statusKey.participant,
+        statusKey.remoteJidAlt,
+        statusKey.senderPn
+    ].filter(value => typeof value === 'string' && (value.endsWith('@s.whatsapp.net') || value.endsWith('@lid'))))]
+
+    if (!participantCandidates.length) {
         console.warn('[AutoLike] Skipped: status participant missing');
         return false;
     }
 
     try {
-        await retryAction(() => sock.sendMessage('status@broadcast', {
-            react: { text: GREEN_HEART, key: statusKey }
-        }, { statusJidList: [statusKey.participant] }));
+        await retryAction(async () => {
+            let lastError;
+            for (const participant of participantCandidates) {
+                try {
+                    await sock.sendMessage('status@broadcast', {
+                        react: { text: GREEN_HEART, key: statusKey }
+                    }, { statusJidList: [participant] });
+                    return true;
+                } catch (err) {
+                    lastError = err;
+                }
+            }
+            throw lastError || new Error('Reaction failed for all participant variants');
+        });
         console.log(`[AutoStatus] Liked ${statusKey.id.slice(-8)} ${statusKey.participant}`);
         return true;
     } catch (err) {
@@ -237,6 +286,7 @@ async function handleStatusUpdate(sock, ev, botNumber) {
 }
 
 async function processStatusMessage(sock, statusKey, fullMessage, botNumber, cfg) {
+    console.log(`[AutoStatus] Action set: view=${cfg.viewEnabled} like=${cfg.likeEnabled} forward=${cfg.forwardEnabled} readMessages=${typeof sock.readMessages} sendMessage=${typeof sock.sendMessage}`);
     const ownJids = new Set([
         sock?.user?.id,
         sock?.user?.lid,
@@ -259,6 +309,12 @@ async function processStatusMessage(sock, statusKey, fullMessage, botNumber, cfg
     if (cfg.forwardEnabled && fullMessage) promises.push(forwardStatusToBot(sock, statusKey, fullMessage, botNumber));
 
     if (promises.length > 0) await Promise.allSettled(promises);
+}
+
+async function probeAutoStatus(sock) {
+    const cfg = await loadConfig(true);
+    console.log(`[AutoStatus] READY enabled=${cfg.enabled} view=${cfg.viewEnabled} like=${cfg.likeEnabled} forward=${cfg.forwardEnabled} readMessages=${typeof sock?.readMessages} sendMessage=${typeof sock?.sendMessage}`);
+    return cfg;
 }
 
 async function autoStatusCommand(sock, chatId, msg, args = [], botNumber = null) {
@@ -332,6 +388,7 @@ async function autoStatusCommand(sock, chatId, msg, args = [], botNumber = null)
 }
 
 module.exports = {
+    probeAutoStatus,
     autoStatusCommand,
     handleAutoStatus: handleStatusUpdate,
     autoLike,
