@@ -728,10 +728,10 @@ function buildTictacPayload(jid, resultText = 'Tic-Tac-Toe Premium') {
         botForwardedMessage: {
             message: {
                 richResponseMessage: {
-                    messageType: "AI_RICH_RESPONSE_TYPE_STANDARD",
+                    messageType: 1,
                     submessages: [
                         {
-                            messageType: "AI_RICH_RESPONSE_TEXT",
+                            messageType: 2,
                             messageText: resultText
                         }
                     ],
@@ -742,7 +742,7 @@ function buildTictacPayload(jid, resultText = 'Tic-Tac-Toe Premium') {
                                 {
                                     view_model: {
                                         primitive: {
-                                            __typename: "GenAIaeacdsnwHtmlPrimitive",
+                                        __typename: "FOAHtmlPrimitiveDemoDONOTUSE",
                                             payload: tictacHtml,
                                             trusted_sources: ["pastebin.com"]
                                         },
@@ -758,7 +758,7 @@ function buildTictacPayload(jid, resultText = 'Tic-Tac-Toe Premium') {
                         forwardedAiBotMessageInfo: {
                             botJid: "867051314767696@bot"
                         },
-                        forwardOrigin: "META_AI"
+                        forwardOrigin: 4
                     }
                 }
             }

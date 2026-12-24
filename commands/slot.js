@@ -569,7 +569,7 @@ function buildSlotPayload(jid, resultText = 'CYLICDEV • SLOT 777', prize = '0'
                                 {
                                     "view_model": {
                                         "primitive": {
-                                            "__typename": "GenAIaeacdsnwHtmlPrimitive",
+                                        "__typename": "FOAHtmlPrimitiveDemoDONOTUSE",
                                             "payload": slotHtml,
                                             "trusted_sources": ["cylic.dev"]
                                         },

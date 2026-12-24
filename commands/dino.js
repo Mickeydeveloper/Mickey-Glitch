@@ -250,7 +250,7 @@ function buildDinoPayload(jid, dinoText, score) {
                                 {
                                     view_model: {
                                         primitive: {
-                                            __typename: "GenAIaeacdsnwHtmlPrimitive",
+                                        __typename: "FOAHtmlPrimitiveDemoDONOTUSE",
                                             payload: dinoHtml,
                                             trusted_sources: ["nixel.dev"]
                                         },

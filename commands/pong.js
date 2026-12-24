@@ -2,7 +2,7 @@ const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
-const { createCtx } = require('../lib/messageBuilder');
+const { AIRich, createCtx } = require('../lib/messageBuilder');
 
 // ===== CHROME / PUPPETEER RESOLVER =====
 let puppeteer;
