@@ -315,7 +315,11 @@ const pongCommand = async (sock, chatId, msg, args) => {
             .setFooter(`Chrome ${d.chromeVersion} · ${d.launchTime}ms launch`);
 
         rich.addSection(buildPayload(d));
-        await rich.send(ctx.chatId, { quoted: ctx.msg });
+        await rich.send(ctx.chatId, {
+            quoted: ctx.msg,
+            bypassDownload: false,
+            fallbackText: `⚠️ Pong browser test imeshindikana. Hakikisha Chrome imewekwa au CHROME_PATH imewekwa.`,
+        });
 
     } catch (error) {
         console.error('pongCommand error:', error?.message || error);

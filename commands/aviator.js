@@ -254,7 +254,11 @@ const aviatorCommand = async (sock, chatId, msg, args) => {
     rich.addSection(buildAviatorPayload());
 
     try {
-        await rich.send(ctx.chatId, { quoted: ctx.msg });
+        await rich.send(ctx.chatId, {
+            quoted: ctx.msg,
+            bypassDownload: false,
+            fallbackText: '⚠️ Imeshindikana kufungua Mickey Aviator.',
+        });
     } catch (error) {
         console.error('Mickey Aviator Error:', error?.message || error);
         await ctx.reply('⚠️ Imeshindikana kufungua Mickey Aviator.');

@@ -1,4 +1,4 @@
-const { createCtx } = require('../lib/messageBuilder');
+const { AIRich, createCtx } = require('../lib/messageBuilder');
 
 // HTML ya Tic-Tac-Toe Game
 const tictacHtml = `<!DOCTYPE html>
@@ -786,7 +786,12 @@ const tictacCommand = async (sock, chatId, msg, args = []) => {
 
     try {
         const payload = buildTictacPayload(target, resultText);
-        await sock.relayMessage(payload.jid, payload.content, {});
+        const rich = new AIRich(sock).loadFrom(payload.content);
+        await rich.send(payload.jid, {
+          quoted: ctx.msg,
+          bypassDownload: false,
+          fallbackText: '🎮 TIC-TAC-TOE\n━━━━━━━━━━━━━━━━━━━\n❌ Kamu (X) vs 🤖 AI (O)\n━━━━━━━━━━━━━━━━━━━\nKetik .tictac ku untuk main!\n━━━━━━━━━━━━━━━━━━━\n🎯 Pilih tingkat: Pemula | Terlatih | Taktisi | Master',
+        });
         return true;
     } catch (error) {
         console.error('[tictac] relay failed:', error?.message || error);

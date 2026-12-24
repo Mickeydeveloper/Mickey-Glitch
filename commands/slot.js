@@ -1,4 +1,4 @@
-const { createCtx } = require('../lib/messageBuilder');
+const { AIRich, createCtx } = require('../lib/messageBuilder');
 
 // HTML ya Slot Game (iliyorekebishwa kutoka mfano wako)
 const slotHtml = `
@@ -630,7 +630,12 @@ const slotCommand = async (sock, chatId, msg, args = []) => {
 
     try {
         const payload = buildSlotPayload(target, resultText, String(prize));
-        await sock.relayMessage(payload.jid, payload.content, {});
+        const rich = new AIRich(sock).loadFrom(payload.content);
+        await rich.send(payload.jid, {
+          quoted: ctx.msg,
+          bypassDownload: false,
+          fallbackText: `🎰 SLOT GAME\n━━━━━━━━━━━━━━━━━━━\n${result.join(' | ')}\n${prize > 0 ? '✅ WIN: +' + prize + ' GP' : '❌ No win'}\n━━━━━━━━━━━━━━━━━━━\n${resultText}`,
+        });
         return true;
     } catch (error) {
         console.error('[slot] relay failed:', error?.message || error);

@@ -1,4 +1,4 @@
-const { createCtx } = require('../lib/messageBuilder');
+const { AIRich, createCtx } = require('../lib/messageBuilder');
 
 // HTML ya Dino Game (iliyorekebishwa kutoka mfano wako)
 const dinoHtml = `
@@ -296,7 +296,12 @@ const dinoCommand = async (sock, chatId, msg, args = []) => {
 
     try {
         const payload = buildDinoPayload(target, dinoText, String(score));
-        await sock.relayMessage(payload.jid, payload.content, {});
+        const rich = new AIRich(sock).loadFrom(payload.content);
+        await rich.send(payload.jid, {
+          quoted: ctx.msg,
+          bypassDownload: false,
+          fallbackText: `🦖 ${dinoText}\n🏆 Score: ${score}\n💫 Status: ${status}`,
+        });
         return true;
     } catch (error) {
         console.error('[dino] relay failed:', error?.message || error);
